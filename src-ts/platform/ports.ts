@@ -7,6 +7,7 @@
 
 export type FsStat = {
   mtimeMs: number;
+  ctimeMs?: number;
   size: number;
   isDirectory: boolean;
 };
@@ -63,8 +64,8 @@ export type RemoveFileIfUnchangedResult = {
 
 export type HandleIdentity = {
   isFile: boolean;
-  dev: number;
-  ino: number;
+  dev: bigint;
+  ino: bigint;
 };
 
 // Opaque owner token for a desktop filesystem lease. The implementation binds
@@ -92,7 +93,7 @@ export type FsLeasePort = {
 // checks plus handle-based streaming). null where the platform filesystem
 // exposes no such surface — the mobile adapter sandbox is the guarantee there.
 export type FsRestoreProbe = {
-  lstatIdentity(filePath: string): Promise<{ isFile: boolean; isSymbolicLink: boolean; dev: number; ino: number }>;
+  lstatIdentity(filePath: string): Promise<HandleIdentity & { isSymbolicLink: boolean }>;
   realpath(filePath: string): Promise<string>;
   // Sequence: open source handle -> afterOpen (returns release hook) ->
   // handle.stat -> afterStat (validations while the handle is open) ->
@@ -138,6 +139,8 @@ export type FsPort = {
   // are already relative; desktop strips the current vault base path.
   toVaultRelativePath(filePath: string): string;
   exists(filePath: string): Promise<boolean>;
+  // Optional. Mobile adapters do not expose trustworthy free space.
+  availableBytes?(directory: string): Promise<number | null>;
   mkdir(dirPath: string): Promise<void>;
   // Mobile serializes text reads with every other full-buffer operation and
   // rejects files that exceed its buffered-file budget before or after read.

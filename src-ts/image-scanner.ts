@@ -1,15 +1,21 @@
 import * as obsidian from "obsidian";
-import { getLogTag, getVaultFileByPath, getVaultFolderPath, normalizeVaultPath, resolveVaultDotSegments, vaultFileExtension } from "./utils";
+import { getLogTag, getVaultFileByPath, getVaultFolderPath, isExternalFile, normalizeVaultPath, resolveVaultDotSegments, vaultBasename, vaultFileExtension } from "./utils";
 import type LocalImageCompressPlugin from "./plugin";
 
 type ImageLookup = {
-  imageFiles: obsidian.TFile[];
-  byPath: Map<string, obsidian.TFile>;
   byName: Map<string, obsidian.TFile[]>;
 };
 
 const MARKDOWN_IMAGE_TARGET_MAX_PAREN_DEPTH = 100;
 const MARKDOWN_IMAGE_TARGET_MAX_LENGTH = 4096;
+
+function isEscaped(content: string, index: number) {
+  let start = index;
+  while (start > 0 && content[start - 1] === "\\") {
+    start--;
+  }
+  return (index - start) % 2 !== 0;
+}
 
 export class ImageScanner {
   private readonly plugin: LocalImageCompressPlugin;
@@ -30,9 +36,6 @@ export class ImageScanner {
     if (!target) {
       return null;
     }
-    if (/^(https?:|data:)/i.test(target)) {
-      return null;
-    }
     if (target.startsWith("<")) {
       const closingIndex = target.indexOf(">");
       if (closingIndex === -1) {
@@ -41,9 +44,6 @@ export class ImageScanner {
       target = target.slice(1, closingIndex);
     } else {
       target = target.replace(/\s+(['"]).*\1\s*$/, "").trim();
-    }
-    if (/^(https?:|data:)/i.test(target)) {
-      return null;
     }
     const targetBeforeHash = target.split("#")[0] || "";
     target = (targetBeforeHash.split("?")[0] || "").trim();
@@ -54,6 +54,10 @@ export class ImageScanner {
       console.debug(getLogTag(this.plugin), "Failed to decode embedded image target:", error);
     }
     target = target.replace(/\\([() |])/g, "$1");
+    // Validate after decoding, before path normalization can hide a URI or UNC prefix.
+    if (/^(?:[a-z][a-z0-9+.-]*:|[/\\]{2})/i.test(target.trimStart())) {
+      return null;
+    }
     return this.isCompressibleImageTarget(target) ? target : null;
   }
 
@@ -146,16 +150,16 @@ export class ImageScanner {
     if (this.imageLookupCache?.source === allFiles) {
       return this.imageLookupCache.lookup;
     }
-    const imageFiles = allFiles.filter((file) => this.plugin.isImageFile(file));
-    const byPath = new Map<string, obsidian.TFile>();
     const byName = new Map<string, obsidian.TFile[]>();
-    for (const file of imageFiles) {
-      byPath.set(file.path, file);
+    for (const file of allFiles) {
+      if (!this.plugin.isImageFile(file)) {
+        continue;
+      }
       const namedFiles = byName.get(file.name) || [];
       namedFiles.push(file);
       byName.set(file.name, namedFiles);
     }
-    const lookup = { imageFiles, byPath, byName };
+    const lookup = { byName };
     this.imageLookupCache = { source: allFiles, lookup };
     return lookup;
   }
@@ -178,38 +182,29 @@ export class ImageScanner {
     return resolved;
   }
 
-  resolveImageTarget(target: string, lookupOrAllFiles: ImageLookup | obsidian.TFile[], notePath = "", preferNoteRelative = false): obsidian.TFile | null {
-    const lookup = Array.isArray(lookupOrAllFiles) ? this.buildImageLookup(lookupOrAllFiles) : lookupOrAllFiles;
+  resolveImageTarget(target: string, getLookup: () => ImageLookup, notePath = "", preferNoteRelative = false): obsidian.TFile | null {
     const normalizedTarget = normalizeVaultPath(target);
-    const candidatePaths: string[] = [];
-    if (preferNoteRelative) {
-      const relativeTarget = this.resolveNoteRelativeTarget(normalizedTarget, notePath);
-      if (relativeTarget) {
-        candidatePaths.push(relativeTarget);
+    if (!normalizedTarget || normalizedTarget.startsWith("/")) {
+      return null;
+    }
+    const relative = preferNoteRelative ? this.resolveNoteRelativeTarget(normalizedTarget, notePath) : null;
+    if (relative && relative !== normalizedTarget) {
+      const file = getVaultFileByPath(this.plugin.app.vault, relative);
+      if (file && this.plugin.isImageFile(file)) {
+        return file;
       }
     }
-    candidatePaths.push(normalizedTarget);
-    for (const candidatePath of candidatePaths) {
-      const indexedFile = lookup.byPath.get(candidatePath);
-      if (indexedFile) {
-        return indexedFile;
-      }
-      const directFile = getVaultFileByPath(this.plugin.app.vault, candidatePath);
-      if (directFile && this.plugin.isImageFile(directFile)) {
-        return directFile;
-      }
-    }
-    if (!normalizedTarget) {
+    if (normalizedTarget.split("/").includes("..")) {
       return null;
     }
     const directFile = getVaultFileByPath(this.plugin.app.vault, normalizedTarget);
     if (directFile && this.plugin.isImageFile(directFile)) {
       return directFile;
     }
-    const hasFolder = normalizedTarget.includes("/");
-    const candidates = hasFolder
-      ? lookup.imageFiles.filter((file) => file.path === normalizedTarget || file.path.endsWith(`/${normalizedTarget}`))
-      : lookup.byName.get(normalizedTarget) || [];
+    const namedFiles = getLookup().byName.get(vaultBasename(normalizedTarget)) || [];
+    const candidates = normalizedTarget.includes("/")
+      ? namedFiles.filter((file) => file.path === normalizedTarget || file.path.endsWith(`/${normalizedTarget}`))
+      : namedFiles;
     if (candidates.length === 1) {
       return candidates[0] ?? null;
     }
@@ -221,86 +216,75 @@ export class ImageScanner {
 
   extractMarkdownImageTargets(content: string): string[] {
     const targets: string[] = [];
-    let searchIndex = 0;
-    while (searchIndex < content.length) {
-      const imageStart = content.indexOf("![", searchIndex);
-      if (imageStart === -1) {
+    let cursor = 0;
+    while (cursor < content.length) {
+      const start = content.indexOf("![", cursor);
+      if (start === -1) {
         break;
       }
-      const destinationStart = content.indexOf("](", imageStart + 2);
-      if (destinationStart === -1) {
-        searchIndex = imageStart + 2;
+      cursor = start + 2;
+      if (isEscaped(content, start)) {
         continue;
       }
-      let index = destinationStart + 2;
-      let depth = 0;
-      let targetLength = 0;
-      const targetParts: string[] = [];
-      let closed = false;
-      let aborted = false;
-      const appendTargetPart = (part: string) => {
-        if (targetLength + part.length > MARKDOWN_IMAGE_TARGET_MAX_LENGTH) {
-          aborted = true;
-          return false;
-        }
-        targetParts.push(part);
-        targetLength += part.length;
-        return true;
-      };
-      while (index < content.length) {
-        const char = content[index];
-        if (char === undefined) {
+
+      // Only a destination immediately following this label can be its image.
+      let brackets = 1;
+      while (cursor < content.length && brackets > 0) {
+        const char = content[cursor];
+        if (char === "!" && content[cursor + 1] === "[") {
           break;
         }
+        cursor++;
         if (char === "\\") {
-          if (!appendTargetPart(char)) {
-            break;
-          }
-          const escapedChar = content[index + 1];
-          if (escapedChar !== undefined) {
-            if (!appendTargetPart(escapedChar)) {
-              break;
-            }
-            index += 2;
-            continue;
-          }
-          index++;
+          cursor++;
+        } else if (char === "[") {
+          brackets++;
+        } else if (char === "]") {
+          brackets--;
+        }
+      }
+      if (brackets !== 0 || content[cursor] !== "(") {
+        continue;
+      }
+
+      const targetStart = ++cursor;
+      let depth = 0;
+      let nextImage = -1;
+      while (cursor < content.length && cursor - targetStart <= MARKDOWN_IMAGE_TARGET_MAX_LENGTH) {
+        const char = content[cursor];
+        if (char === "\\") {
+          cursor += 2;
           continue;
         }
+        if (nextImage === -1 && char === "!" && content[cursor + 1] === "[") {
+          nextImage = cursor;
+        }
         if (char === "(") {
-          depth++;
-          if (depth > MARKDOWN_IMAGE_TARGET_MAX_PAREN_DEPTH || !appendTargetPart(char)) {
-            aborted = true;
+          if (++depth > MARKDOWN_IMAGE_TARGET_MAX_PAREN_DEPTH) {
             break;
           }
         } else if (char === ")") {
           if (depth === 0) {
-            closed = true;
-            index++;
+            targets.push(content.slice(targetStart, cursor));
+            nextImage = -1;
+            cursor++;
             break;
           }
           depth--;
-          if (!appendTargetPart(char)) {
-            break;
-          }
-        } else {
-          if (!appendTargetPart(char)) {
-            break;
-          }
         }
-        index++;
+        cursor++;
       }
-      if (closed && !aborted) {
-        targets.push(targetParts.join(""));
-        searchIndex = index;
-      } else {
-        searchIndex = destinationStart + 2;
+      if (nextImage !== -1) {
+        cursor = nextImage;
       }
     }
     return targets;
   }
 
   async getImagesInNote(file: obsidian.TFile): Promise<obsidian.TFile[]> {
+    if (isExternalFile(file)) {
+      return [];
+    }
     try {
       const content = await this.plugin.app.vault.cachedRead(file);
       if (this.plugin.isUnloading) {
@@ -309,10 +293,10 @@ export class ImageScanner {
       const searchableContent = this.stripMarkdownCode(content);
       const targets: Array<{ target: string; preferNoteRelative: boolean }> = [];
       let match: RegExpExecArray | null;
-      const wikiImageRegex = /!\[\[([^\]]+)\]\]/g;
+      const wikiImageRegex = /!\[\[([^\][\r\n]+)\]\]/g;
       while ((match = wikiImageRegex.exec(searchableContent)) !== null) {
         const rawWikiTarget = match[1];
-        if (!rawWikiTarget) {
+        if (!rawWikiTarget || isEscaped(searchableContent, match.index)) {
           continue;
         }
         const wikiTarget = this.normalizeEmbeddedImageTarget(this.getWikiTargetBeforeAlias(rawWikiTarget));
@@ -331,10 +315,10 @@ export class ImageScanner {
       }
       const imageFiles: obsidian.TFile[] = [];
       const seenPaths = new Set<string>();
-      const allFiles = this.plugin.app.vault.getFiles();
-      const lookup = this.buildImageLookup(allFiles);
+      let lookup: ImageLookup | undefined;
+      const getLookup = () => lookup ??= this.buildImageLookup(this.plugin.app.vault.getFiles());
       for (const { target, preferNoteRelative } of targets) {
-        const foundFile = this.resolveImageTarget(target, lookup, file?.path || "", preferNoteRelative);
+        const foundFile = this.resolveImageTarget(target, getLookup, file.path, preferNoteRelative);
         if (foundFile && !seenPaths.has(foundFile.path)) {
           seenPaths.add(foundFile.path);
           imageFiles.push(foundFile);

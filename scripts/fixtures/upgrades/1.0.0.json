@@ -1,0 +1,38 @@
+{
+  "version": "1.0.0",
+  "rev": "22bcf23",
+  "files": [
+    {
+      "path": "Фото/окно.jpg",
+      "size": 40000,
+      "mtime": 1755431000000.2,
+      "byte": 66
+    },
+    {
+      "path": "Фото/ночь.png",
+      "size": 1200,
+      "mtime": 1755430000100.7,
+      "byte": 65
+    }
+  ],
+  "settings": null,
+  "cache": {
+    "entries": {
+      "Фото/окно.jpg:87c841b873fc8af2a3fc677f014a1be5:1755430000000.4": {
+        "md5": "87c841b873fc8af2a3fc677f014a1be5",
+        "mtime": 1755430000000,
+        "timestamp": 1797477611481,
+        "originalSize": 80000
+      },
+      "Фото/ночь.png": {
+        "md5": "60f1a26612dc049ce3e00fe917b6475d",
+        "mtime": 1755430000100.7,
+        "timestamp": 1797477611486,
+        "skipped": true,
+        "reason": "too_small",
+        "originalSize": 1200
+      }
+    },
+    "version": "1.0.0"
+  }
+}

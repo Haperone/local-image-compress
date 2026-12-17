@@ -1,9 +1,12 @@
 import * as obsidian from "obsidian";
 import { t } from "./i18n";
 import { ConcurrencyLimiter } from "./concurrency-limiter";
+import { isImageBackupDirectory } from "./backup-storage";
 import { getPlatformWorkerPoolSize } from "./settings";
 import { getErrorCode, getErrorMessage, getLogTag, getPluginName, getVaultFileByPath, isAllowedByRoots, isInsideOutputFolder, isSafeVaultRelativePath, normalizeVaultPath, normalizeVaultPathForComparison, randomHexSuffix, vaultBasename, vaultFileExtension } from "./utils";
 import type LocalImageCompressPlugin from "./plugin";
+import type { MoveBackupPlan } from "./services/move-backup-preflight";
+import { showReview, type ReviewRow } from "./ui/review-modal";
 
 export type CompressedFileRecord = {
   compressedPath: string;
@@ -64,7 +67,7 @@ export class MoveService {
   }
 
   getIOConcurrency() {
-    if (this.ports().fs.sync === null) {
+    if (this.plugin.settings.resourceSaver || this.ports().fs.sync === null) {
       return 1;
     }
     const activeWorkerCount = getPlatformWorkerPoolSize(
@@ -172,8 +175,33 @@ export class MoveService {
     }
   }
 
-  async moveCompressedToFiles() {
-    if (this.moveOperationInProgress) {
+  async confirmMove(plan: MoveBackupPlan, allFiles: CompressedFileRecord[]) {
+    const { app, savingsCalculator } = this.plugin;
+    const required = plan.backupBytes + plan.stagingBytes;
+    const insufficient = plan.availableBytes !== null && plan.availableBytes < required;
+    const rows: ReviewRow[] = [
+      [t(app, "move.replace"), plan.replacements],
+      [t(app, "move.reconcile"), plan.reconciliations],
+      [t(app, "progress.skipped"), plan.conflicts],
+      [t(app, "move.copySize"), savingsCalculator.formatFileSize(plan.backupBytes)],
+      [t(app, "space.needed"), savingsCalculator.formatFileSize(required)],
+      [t(app, "space.free"), plan.availableBytes === null ? t(app, "space.unknown") : savingsCalculator.formatFileSize(plan.availableBytes)]
+    ];
+    const landed = new Set(plan.tasks.filter(task => task.landed).map(task => task.compressedFile));
+    return await showReview(this.plugin, {
+      action: "move", title: t(app, "move.title"),
+      description: t(app, insufficient ? "space.insufficient" : "move.warning.review"),
+      rows, warning: true,
+      details: allFiles.map(file => [
+        file.moveSkipReason || t(app, landed.has(file) ? "move.reconcile" : "move.replace"),
+        file.originalPath ? `${file.compressedPath} → ${file.originalPath}` : file.compressedPath
+      ]),
+      ...(!insufficient && plan.replacements + plan.reconciliations > 0 ? { confirm: t(app, "move.button") } : {})
+    });
+  }
+
+  async moveCompressedToFiles(mode: "manual" | "automatic" = "manual") {
+    if (this.moveOperationInProgress || !this.plugin.cache.isAcceptingWrites()) {
       return;
     }
     this.moveOperationInProgress = true;
@@ -181,97 +209,104 @@ export class MoveService {
       if (!await this.plugin.waitForCompressionIdle()) {
         return;
       }
-      await this.plugin.withCompressionGuards(
-        async () => {
+      const compressedFolderPath = this.plugin.getOutputFolder();
+
+      const compressedFolderExists = await this.pathExists(compressedFolderPath);
+      const allCompressedFiles = await this.getCompressedMoveCandidates();
+      if (!compressedFolderExists && allCompressedFiles.length === 0) {
+        new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noCompressedFolder")}`);
+        return;
+      }
+
+      if (allCompressedFiles.length === 0) {
+        new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noneToMove")}`);
+        return;
+      }
+
+      const compressedFiles: CompressedFileRecord[] = [];
+      let skippedCount = 0;
+      const originalLookup = this.buildOriginalFileLookup();
+      for (const compressedFile of allCompressedFiles) {
+        const originalPath = await this.findOriginalFileForCompressed(compressedFile, originalLookup);
+        if (originalPath) {
+          compressedFile.originalPath = originalPath;
+          compressedFiles.push(compressedFile);
+        } else if (compressedFile.moveSkipReason) {
+          skippedCount++;
+        }
+      }
+
+      if (compressedFiles.length === 0 && mode === "automatic") {
+        const skippedReasonText = this.getMoveSkipReasonGroups(allCompressedFiles)
+          .map((group) => `${group.reason}: ${group.count}`)
+          .join("; ");
+        const skippedDetails = skippedReasonText ? `; ${skippedReasonText}` : "";
+        const skippedText = skippedCount > 0 ? ` (${t(this.plugin.app, "progress.skipped")}: ${skippedCount}${skippedDetails})` : "";
+        new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noneWithOriginals")}${skippedText}`);
+        return;
+      }
+
+      let prepared: MoveBackupPlan | undefined;
+      if (mode === "manual") {
+        prepared = await this.plugin.moveBackupPreflight.planBackup(compressedFiles);
+        prepared.conflicts += skippedCount;
+        if (this.isUnloading() || !await this.confirmMove(prepared, allCompressedFiles)) return;
+        if (this.isUnloading() || this.plugin.getOutputFolder() !== compressedFolderPath ||
+            compressedFiles.some(file => !file.originalPath || !this.isAllowedOriginalPath(file.originalPath))) {
+          if (!this.isUnloading()) new obsidian.Notice(t(this.plugin.app, "move.skip.externalModification"));
+          return;
+        }
+      }
+      await this.plugin.withCompressionGuards(async () => {
+        const backupResult = await this.createBackupBeforeMove(compressedFiles, prepared);
+        skippedCount += backupResult.skippedCount;
+        let errorCount = backupResult.errorCount;
+        const filesToMove = backupResult.files;
+
+        if (filesToMove.length === 0) {
+          await this.runPostCommitMaintenance("reconciled result presentation", () => this.showMoveResult(backupResult.reconciledCount, errorCount, backupResult.backupCreated, skippedCount, allCompressedFiles));
+          await this.runPostCommitMaintenance("reconciled image index rebuild", async () => await this.plugin.rebuildImageIndex("move-compressed"));
+          await this.runPostCommitMaintenance("reconciled status bar update", async () => await this.plugin.statusBarController.update());
+          return;
+        }
+
+        const progressModal = this.showMoveProgressModal(filesToMove.length);
+
+        let successCount = backupResult.reconciledCount;
+
         try {
-          const compressedFolderPath = this.plugin.getOutputFolder();
+          for (let i = 0; i < filesToMove.length; i++) {
+            const compressedFile = filesToMove[i];
+            if (!compressedFile) {
+              continue;
+            }
 
-          const compressedFolderExists = await this.pathExists(compressedFolderPath);
-          const allCompressedFiles = await this.getCompressedMoveCandidates();
-          if (!compressedFolderExists && allCompressedFiles.length === 0) {
-            new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noCompressedFolder")}`);
-            return;
-          }
-
-          if (allCompressedFiles.length === 0) {
-            new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noneToMove")}`);
-            return;
-          }
-
-          const compressedFiles: CompressedFileRecord[] = [];
-          let skippedCount = 0;
-          const originalLookup = this.buildOriginalFileLookup();
-          for (const compressedFile of allCompressedFiles) {
-            const originalPath = await this.findOriginalFileForCompressed(compressedFile, originalLookup);
-            if (originalPath) {
-              compressedFile.originalPath = originalPath;
-              compressedFiles.push(compressedFile);
-            } else if (compressedFile.moveSkipReason) {
-              skippedCount++;
+            try {
+              progressModal.updateProgress(i + 1, filesToMove.length, compressedFile.name);
+              await this.moveSingleFile(compressedFile);
+              if (compressedFile.moveSkipReason) {
+                skippedCount++;
+              } else {
+                successCount++;
+              }
+              await new Promise((resolve) => this.plugin.setWindowTimeout(resolve, 50));
+            } catch (error) {
+              console.error(getLogTag(this.plugin), `Move error for ${compressedFile.name}:`, getErrorMessage(error));
+              errorCount++;
             }
           }
-
-          if (compressedFiles.length === 0) {
-            const skippedReasonText = this.getMoveSkipReasonGroups(allCompressedFiles)
-              .map((group) => `${group.reason}: ${group.count}`)
-              .join("; ");
-            const skippedDetails = skippedReasonText ? `; ${skippedReasonText}` : "";
-            const skippedText = skippedCount > 0 ? ` (${t(this.plugin.app, "progress.skipped")}: ${skippedCount}${skippedDetails})` : "";
-            new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "move.noneWithOriginals")}${skippedText}`);
-            return;
-          }
-
-          const backupResult = await this.createBackupBeforeMove(compressedFiles);
-          skippedCount += backupResult.skippedCount;
-          let errorCount = backupResult.errorCount;
-          const filesToMove = backupResult.files;
-
-          if (filesToMove.length === 0) {
-            await this.runPostCommitMaintenance("reconciled result presentation", () => this.showMoveResult(backupResult.reconciledCount, errorCount, backupResult.backupCreated, skippedCount, allCompressedFiles));
-            await this.runPostCommitMaintenance("reconciled image index rebuild", async () => await this.plugin.rebuildImageIndex("move-compressed"));
-            await this.runPostCommitMaintenance("reconciled status bar update", async () => await this.plugin.statusBarController.update());
-            return;
-          }
-
-          const progressModal = this.showMoveProgressModal(filesToMove.length);
-
-          let successCount = backupResult.reconciledCount;
-
-          try {
-            for (let i = 0; i < filesToMove.length; i++) {
-              const compressedFile = filesToMove[i];
-              if (!compressedFile) {
-                continue;
-              }
-
-              try {
-                progressModal.updateProgress(i + 1, filesToMove.length, compressedFile.name);
-                await this.moveSingleFile(compressedFile);
-                if (compressedFile.moveSkipReason) {
-                  skippedCount++;
-                } else {
-                  successCount++;
-                }
-                await new Promise((resolve) => this.plugin.setWindowTimeout(resolve, 50));
-              } catch (error) {
-                console.error(getLogTag(this.plugin), `Move error for ${compressedFile.name}:`, getErrorMessage(error));
-                errorCount++;
-              }
-            }
-          } finally {
-            // III2-A-3: guarantee the progress modal closes even if the loop body
-            // throws an unexpected error, so it can never stay open indefinitely.
-            progressModal.close();
-          }
-          await this.runPostCommitMaintenance("result presentation", () => this.showMoveResult(successCount, errorCount, backupResult.backupCreated, skippedCount, allCompressedFiles));
-          await this.runPostCommitMaintenance("image index rebuild", async () => await this.plugin.rebuildImageIndex("move-compressed"));
-          await this.runPostCommitMaintenance("status bar update", async () => await this.plugin.statusBarController.update());
-        } catch (error) {
-          console.error(getLogTag(this.plugin), "Error while moving files:", error);
-          new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "progress.error")}`);
+        } finally {
+          // III2-A-3: guarantee the progress modal closes even if the loop body
+          // throws an unexpected error, so it can never stay open indefinitely.
+          progressModal.close();
         }
-        }
-      );
+        await this.runPostCommitMaintenance("result presentation", () => this.showMoveResult(successCount, errorCount, backupResult.backupCreated, skippedCount, allCompressedFiles));
+        await this.runPostCommitMaintenance("image index rebuild", async () => await this.plugin.rebuildImageIndex("move-compressed"));
+        await this.runPostCommitMaintenance("status bar update", async () => await this.plugin.statusBarController.update());
+      });
+    } catch (error) {
+      console.error(getLogTag(this.plugin), "Error while moving files:", error);
+      new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "progress.error")}`);
     } finally {
       this.moveOperationInProgress = false;
     }
@@ -372,8 +407,8 @@ export class MoveService {
     return files;
   }
 
-  async createBackupBeforeMove(compressedFiles: CompressedFileRecord[]) {
-    return await this.plugin.moveBackupPreflight.createBackupBeforeMove(compressedFiles);
+  async createBackupBeforeMove(compressedFiles: CompressedFileRecord[], prepared?: MoveBackupPlan) {
+    return await this.plugin.moveBackupPreflight.createBackupBeforeMove(compressedFiles, prepared);
   }
 
   async applyBackupsRetention(backupDir: string) {
@@ -390,7 +425,7 @@ export class MoveService {
       const ttlMs = days * 24 * 60 * 60 * 1000;
 
       const backupEntries = (await this.ports().fs.listEntries(backupDir))
-        .filter((entry) => entry.isDirectory);
+        .filter(isImageBackupDirectory);
       const retentionLimiter = new ConcurrencyLimiter(this.getIOConcurrency());
       await Promise.allSettled(backupEntries.map((entry) => retentionLimiter.run(async () => {
         const entryPath = this.ports().fs.joinPath(backupDir, entry.name);
@@ -567,14 +602,14 @@ export class MoveService {
           try {
             await this.restoreOriginalFromBackup(compressedFile, originalPath, expectedCompressedSha256);
           } catch (recoveryError) {
-            throw new Error(`Replacement failed after a concurrent target change. The newer target was preserved. Verified backup: ${compressedFile.originalBackupPath}. ${getErrorMessage(recoveryError)}`);
+            throw new Error(`Replacement failed after a concurrent target change. The newer target was preserved. Verified backup: ${compressedFile.originalBackupPath}. ${getErrorMessage(recoveryError)}`, { cause: recoveryError });
           }
         } else {
           const currentOriginal = await this.ports().fs.stat(originalPath);
           if (!currentOriginal) {
             await this.restoreOriginalFromBackup(compressedFile, originalPath, expectedCompressedSha256);
           } else if (await this.ports().hash.fileSha256Hex(originalPath) !== compressedFile.originalSha256BeforeMove) {
-            throw new Error(`Replacement failed while the original also changed. Preserved backup: ${compressedFile.originalBackupPath}. ${getErrorMessage(replacementError)}`);
+            throw new Error(`Replacement failed while the original also changed. Preserved backup: ${compressedFile.originalBackupPath}. ${getErrorMessage(replacementError)}`, { cause: replacementError });
           }
         }
         throw replacementError;
@@ -668,7 +703,7 @@ export class MoveService {
       } else {
         console.warn(getLogTag(this.plugin), `Unverified original recovery temp retained for ${compressedFile.name}:`, recoveryTemp);
       }
-      throw new Error(`Original recovery failed for ${compressedFile.name}. Verified backup: ${backupPath}. ${getErrorMessage(error)}`);
+      throw new Error(`Original recovery failed for ${compressedFile.name}. Verified backup: ${backupPath}. ${getErrorMessage(error)}`, { cause: error });
     }
   }
 
@@ -692,7 +727,7 @@ export class MoveService {
     try {
       return await this.ports().fs.compareFileContents(leftPath, rightPath);
     } catch (error) {
-      throw new Error(`Content comparison failed for ${vaultBasename(leftPath)} and ${vaultBasename(rightPath)}: ${getErrorMessage(error)}`);
+      throw new Error(`Content comparison failed for ${vaultBasename(leftPath)} and ${vaultBasename(rightPath)}: ${getErrorMessage(error)}`, { cause: error });
     }
   }
 
@@ -716,15 +751,31 @@ export class MoveService {
     this.plugin.moveModals.showMoveResult(successCount, errorCount, backupCreated, skippedCount, compressedFiles);
   }
 
-  async deleteDirectoryRecursiveAsync(dirPath: string): Promise<boolean> {
+  async deleteDirectoryRecursiveAsync(dirPath: string, backupRoot = true): Promise<boolean> {
     try {
+      const realPath = await this.ports().fs.realpath(dirPath);
+      if (normalizeVaultPathForComparison(realPath) !== normalizeVaultPathForComparison(dirPath)) {
+        return false;
+      }
       const entries = await this.ports().fs.listEntries(dirPath);
+      // Only descend into the two trees written by the backup preflight. A
+      // nested quarantine can hold the only copy of a concurrent replacement.
       const fileSnapshots = new Map<string, string>();
       for (const entry of entries) {
-        if (entry.isFile && !entry.isSymbolicLink) {
-          const entryPath = this.ports().fs.joinPath(dirPath, entry.name);
-          fileSnapshots.set(entry.name, await this.ports().hash.fileSha256Hex(entryPath));
+        if (entry.isSymbolicLink || entry.name.toLowerCase().startsWith(".tinylocal-")) {
+          return false;
         }
+        if (entry.isDirectory) {
+          if (backupRoot && entry.name !== "originals" && entry.name !== "compressed") {
+            return false;
+          }
+          continue;
+        }
+        if (backupRoot || !entry.isFile || !this.plugin.isImageFile({ extension: vaultFileExtension(entry.name) })) {
+          return false;
+        }
+        const entryPath = this.ports().fs.joinPath(dirPath, entry.name);
+        fileSnapshots.set(entry.name, await this.ports().hash.fileSha256Hex(entryPath));
       }
       const confirmedEntries = await this.ports().fs.listEntries(dirPath);
       const snapshotSignature = (items: typeof entries) => items
@@ -738,7 +789,7 @@ export class MoveService {
       const cleanupResults = await Promise.allSettled(entries.map((entry) => cleanupLimiter.run(async () => {
         const entryPath = this.ports().fs.joinPath(dirPath, entry.name);
         if (entry.isDirectory) {
-          return await this.deleteDirectoryRecursiveAsync(entryPath);
+          return await this.deleteDirectoryRecursiveAsync(entryPath, false);
         }
         if (!entry.isFile || entry.isSymbolicLink) {
           return false;

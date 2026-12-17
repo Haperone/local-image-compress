@@ -3,9 +3,6 @@ import jpegDecodeWasm from "@jsquash/jpeg/codec/dec/mozjpeg_dec.wasm";
 import jpegEncodeWasm from "@jsquash/jpeg/codec/enc/mozjpeg_enc.wasm";
 import * as pngWasmModule from "@jsquash/png/codec/pkg/squoosh_png_bg.wasm";
 import imagequantWasm from "imagequant/imagequant_bg.wasm";
-import jpegPackage from "@jsquash/jpeg/package.json";
-import pngPackage from "@jsquash/png/package.json";
-import imagequantPackage from "imagequant/package.json";
 import type { CompressionOperationInput, CompressionResult } from "./types";
 import {
   getMaxImagePixelsMillions,
@@ -33,12 +30,6 @@ function isMobilePlatform(): boolean {
 
 // The package ships a wasm-bindgen declaration, while esbuild's binary loader exposes default bytes.
 const pngWasm = (pngWasmModule as unknown as { default: Uint8Array }).default;
-
-export const PACKAGE_VERSIONS = {
-  jpeg: jpegPackage.version,
-  png: pngPackage.version,
-  imagequant: imagequantPackage.version
-};
 
 type BinaryInput = ArrayBuffer | Uint8Array;
 type BinaryVault = {
@@ -87,7 +78,7 @@ export class Compressor {
     this.workerFactory = workerFactory;
     this.fsPort = fsPort;
     this.hashPort = hashPort;
-    this.activeWorkerCount = getPlatformWorkerPoolSize(isMobilePlatform(), getActiveWindowForApp(this.app)?.navigator?.hardwareConcurrency);
+    this.activeWorkerCount = getPlatformWorkerPoolSize(isMobilePlatform(), getActiveWindowForApp(this.app)?.navigator?.hardwareConcurrency, settings.resourceSaver);
     this.applySettings(settings);
     this.wasmBytes = {
       jpegDecode: jpegDecodeWasm,
@@ -122,7 +113,6 @@ export class Compressor {
   createWorkerPool(size = this.activeWorkerCount) {
     return new WorkerPool(
       this.workerFactory,
-      () => this.app,
       () => this.processTimeoutMs,
       () => this.initTimeoutMs,
       workerSource,
@@ -305,6 +295,12 @@ export class Compressor {
       if (await this.hashPort.fileSha256Hex(filePath, bufferedOperationToken) !== sourceSha256) {
         throw new Error(`Compression source content changed during encode: ${filePath}`);
       }
+      // Use the real encoded size for admission. Estimates are advisory, and
+      // an adapter with no capacity API still uses conditional publication.
+      const free = await this.fsPort.availableBytes?.(this.fsPort.dirnamePath(finalOutputPath));
+      if (free !== undefined && free !== null && free < encodedBytes.byteLength) {
+        return { success: false, error: this.text("space.insufficient", "Not enough free space"), skipReason: "insufficient_space" };
+      }
       this.assertLifecycle(lifecycleGeneration);
       await this.writeStagedOutput(
         finalOutputPath,
@@ -376,7 +372,8 @@ export class Compressor {
   }
 
   async readBinaryWithTimeout(vault: BinaryVault, file: TFile, notifyTimeout: (error: Error) => void): Promise<BinaryInput> {
-    const windowRef = getActiveWindowForApp(this.app) || window;
+    // Compression outlives the pop-out that started it.
+    const windowRef = window;
     const readOutcome = Promise.resolve()
       .then(() => vault.readBinary(file))
       .then<ReadOutcome, ReadOutcome>(
@@ -530,7 +527,7 @@ export class Compressor {
       } catch (cleanupError) {
         console.warn(getLogTag(this), "Temporary compressed output cleanup failed:", cleanupError);
       }
-      throw new Error(`${this.text("compress.error.copyCompressed", "Could not copy compressed file")}: ${this.formatErrorForUser(error)}`);
+      throw new Error(`${this.text("compress.error.copyCompressed", "Could not copy compressed file")}: ${this.formatErrorForUser(error)}`, { cause: error });
     }
   }
 
@@ -678,7 +675,7 @@ export class Compressor {
     }
     return typeof error === "string" && error
       ? error
-      : this.text("compress.error.unknown", "unknown error");
+      : this.text("compress.error.unknown", "Unknown error");
   }
 
   formatErrorForUser(error: unknown) {

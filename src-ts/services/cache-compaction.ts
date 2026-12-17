@@ -8,7 +8,7 @@ type CompactionCandidate = {
 };
 
 // Owns cache compaction: deciding which records are superseded or point at missing
-// files and removing them in one backup+authoritative-save transaction (Lesson 63).
+// files and persisting their tombstones together after a successful backup.
 // The Cache keeps thin compactCache/compactPath/compactDeletedPath delegators so
 // external callers and instance-level test mocks stay stable.
 export class CacheCompaction {
@@ -86,8 +86,9 @@ export class CacheCompaction {
       groups.set(pathKey, pathEntries);
     }
     const candidates = new Map<string, CompactionCandidate>();
+    const affectedPaths = new Set<string>();
     let processedGroups = 0;
-    for (const groupEntries of groups.values()) {
+    for (const [pathKey, groupEntries] of groups) {
       const modernEntries = groupEntries.filter(([, entry]) => this.isModernCompactionEntry(entry));
       if (modernEntries.length === 0) {
         continue;
@@ -97,11 +98,19 @@ export class CacheCompaction {
         continue;
       }
       const filePath = this.cache.getEntryPath(firstModernEntry[0], firstModernEntry[1]);
+      if (modernEntries.some(([key, entry]) => this.cache.getEntryPath(key, entry) !== filePath)) {
+        // A case-insensitive host cannot establish which sibling disappeared on another device.
+        continue;
+      }
       const file = getVaultFileByPath(this.cache.app.vault, filePath);
+      const previousCount = candidates.size;
       if (!file) {
-        for (const [cacheKey] of modernEntries) {
-          const entry = this.cache.cacheData.entries[cacheKey];
-          if (entry) {
+        // The Vault index can lag behind storage during startup or sync.
+        if (filePath && !await this.cache.ports.fs.stat(filePath)) {
+          for (const [cacheKey, entry] of modernEntries) {
+            if (await this.pendingOutputExists(entry)) {
+              continue;
+            }
             candidates.set(cacheKey, { signature: JSON.stringify(entry), reason: "missing" });
           }
         }
@@ -116,12 +125,15 @@ export class CacheCompaction {
           }
         }
       }
+      if (candidates.size > previousCount) {
+        affectedPaths.add(pathKey);
+      }
       processedGroups++;
       if (processedGroups % this.compactionBatchSize === 0) {
         await this.cache.yieldToUi();
       }
     }
-    return { candidates };
+    return { candidates, affectedPaths };
   }
   async applyCompaction(entries: CachePathEntries): Promise<CacheCompactionResult> {
     const emptyResult = { removed: 0, missingFilesRemoved: 0, supersededRemoved: 0 };
@@ -132,7 +144,18 @@ export class CacheCompaction {
     if (collected.candidates.size === 0 || !this.cache.isAcceptingWrites()) {
       return emptyResult;
     }
-    await this.cache.createBackup();
+    const raw = await this.cache.readCacheRawIfPresent();
+    const diskEntries = raw === null ? {} : this.cache.validateStoredCache(this.cache.parseCacheJson(raw)).entries;
+    if (!await this.cache.createBackup(raw ?? undefined) || !this.cache.isAcceptingWrites()) {
+      return emptyResult;
+    }
+    // Sync can restore an image, its pending output or a different revision during backup.
+    const affected = this.cache.getCachePathEntries().filter(([key, entry]) =>
+      collected.affectedPaths.has(normalizeVaultPathForComparison(this.cache.getEntryPath(key, entry))));
+    const rechecked = await this.collectCompactionKeys(affected);
+    if (!this.cache.isAcceptingWrites() || this.cache.saveCachePromise) {
+      return emptyResult;
+    }
     let missingFilesRemoved = 0;
     let supersededRemoved = 0;
     const removedEntries: Array<{
@@ -143,7 +166,15 @@ export class CacheCompaction {
     }> = [];
     for (const [cacheKey, candidate] of collected.candidates) {
       const currentEntry = this.cache.cacheData.entries[cacheKey];
-      if (!currentEntry || JSON.stringify(currentEntry) !== candidate.signature) {
+      if (!currentEntry || JSON.stringify(currentEntry) !== candidate.signature || rechecked.candidates.get(cacheKey)?.reason !== candidate.reason) {
+        continue;
+      }
+      const diskEntry = diskEntries[cacheKey];
+      if (diskEntry !== undefined && (!this.cache.isPlainRecord(diskEntry)
+        || this.cache.getEntryMutationSignature(diskEntry) !== this.cache.getEntryMutationSignature(currentEntry))) {
+        continue;
+      }
+      if (candidate.reason === "missing" && getVaultFileByPath(this.cache.app.vault, this.cache.getEntryPath(cacheKey, currentEntry))) {
         continue;
       }
       const previousTombstone = this.cache.getMutationRevision(this.cache.cacheData.tombstones?.[cacheKey]);
@@ -162,7 +193,7 @@ export class CacheCompaction {
     if (removed === 0 || !this.cache.isAcceptingWrites()) {
       return emptyResult;
     }
-    if (!await this.cache.saveCache({ mergeDiskEntries: false, authoritative: true })) {
+    if (!await this.cache.saveCache({ mergeDiskEntries: true, expectedRevision: this.cache.getCacheRevision(raw) })) {
       for (const mutation of removedEntries) {
         this.cache.rollbackTombstoneMutationIfCurrent(
           mutation.cacheKey,

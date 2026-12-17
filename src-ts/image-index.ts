@@ -1,4 +1,4 @@
-import { isAllowedByRoots, isInsideOutputFolder } from "./utils";
+import { isAllowedByRoots, isInsideOutputFolder, normalizeVaultPathForComparison } from "./utils";
 import type { CachePathEntries, FreshCacheEntry } from "./types";
 import type { App, TFile } from "obsidian";
 
@@ -38,7 +38,10 @@ export class ImageIndex {
   private records = new Map<string, ImageIndexRecord>();
   private pendingRebuildMutations = new Map<string, ImageIndexRecord | null>();
   private pendingUpserts = new Map<string, ImageIndexRecord>();
-  private ready = false;
+  private publishedScope: string | null = null;
+  private refreshTask: Promise<void> | null = null;
+  private refreshAll = false;
+  private pendingRefresh = new Set<string>();
   private generation = 0;
   private rebuildingGeneration: number | null = null;
   private snapshot: ImageIndexSnapshot = {
@@ -49,7 +52,7 @@ export class ImageIndex {
   constructor(private app: App, private options: ImageIndexOptions) {}
 
   isReady() {
-    return this.ready;
+    return this.rebuildingGeneration === null && this.publishedScope !== null;
   }
 
   getSnapshot() {
@@ -70,17 +73,34 @@ export class ImageIndex {
 
   cancelPendingWork() {
     this.generation++;
+    this.refreshTask = null;
+    this.refreshAll = false;
+    this.pendingRefresh.clear();
     this.rebuildingGeneration = null;
     this.pendingRebuildMutations.clear();
     this.pendingUpserts.clear();
-    this.ready = false;
+    this.publishedScope = null;
+  }
+
+  private getScope() {
+    return {
+      outputFolder: this.options.getOutputFolder(),
+      allowedRoots: this.options.getAllowedRoots(),
+      supportedExtensions: this.options.getSupportedExtensions()
+    };
   }
 
   async rebuild(cache: ImageIndexCache) {
+    const scope = this.getScope();
+    scope.allowedRoots = scope.allowedRoots.slice();
+    const key = JSON.stringify(scope);
     const generation = ++this.generation;
+    this.refreshTask = null;
+    this.refreshAll = false;
+    this.pendingRefresh.clear();
     this.rebuildingGeneration = generation;
-    const wasReady = this.ready;
-    this.ready = false;
+    // Keep a complete snapshot for recovery only while its scope is still valid.
+    if (this.publishedScope !== key) this.publishedScope = null;
     this.pendingRebuildMutations.clear();
     this.pendingUpserts.clear();
     const nextRecords = new Map<string, ImageIndexRecord>();
@@ -93,7 +113,7 @@ export class ImageIndex {
           return;
         }
         for (const file of files.slice(i, i + batchSize)) {
-          const record = this.createRecord(file);
+          const record = this.createRecord(file, scope);
           if (record) {
             nextRecords.set(record.path, record);
           }
@@ -108,6 +128,10 @@ export class ImageIndex {
       }
       await this.refreshProcessedStatesForRecords(nextRecords, cache, generation);
       if (this.isCurrentGeneration(generation)) {
+        if (key !== JSON.stringify(this.getScope())) {
+          this.publishedScope = null;
+          return;
+        }
         for (const [path, record] of this.pendingRebuildMutations) {
           if (record) {
             nextRecords.set(path, record);
@@ -116,20 +140,22 @@ export class ImageIndex {
           }
         }
         this.records = nextRecords;
-        this.ready = true;
-        this.rebuildingGeneration = null;
-        this.pendingRebuildMutations.clear();
         this.recalculateSnapshot();
+        this.publishedScope = key;
       }
     } catch (error) {
-      // PPP2-B-2: an exception during rebuild must not leave the index permanently
-      // unready. nextRecords is built separately, so this.records still holds the
-      // prior snapshot — restore the previous ready state for the current generation.
-      if (this.isCurrentGeneration(generation)) {
-        this.ready = wasReady;
-        this.rebuildingGeneration = null;
+      if (this.isCurrentGeneration(generation) && key !== JSON.stringify(this.getScope())) {
+        this.publishedScope = null;
       }
       throw error;
+    } finally {
+      if (this.isCurrentGeneration(generation)) {
+        this.rebuildingGeneration = null;
+        this.pendingRebuildMutations.clear();
+      }
+    }
+    if (this.isCurrentGeneration(generation) && this.isReady() && (this.refreshAll || this.pendingRefresh.size)) {
+      await this.startRefresh(cache);
     }
   }
 
@@ -147,9 +173,8 @@ export class ImageIndex {
         return;
       }
       record.processed = processed;
-      this.records.set(record.path, record);
+      this.replaceRecord(record.path, record);
       this.trackRebuildMutation(record.path, record);
-      this.recalculateSnapshot();
     } finally {
       if (this.pendingUpserts.get(record.path) === record) {
         this.pendingUpserts.delete(record.path);
@@ -165,20 +190,65 @@ export class ImageIndex {
   remove(filePath: string) {
     if (filePath) {
       this.pendingUpserts.delete(filePath);
-      this.records.delete(filePath);
+      this.replaceRecord(filePath, null);
       this.trackRebuildMutation(filePath, null);
-      this.recalculateSnapshot();
     }
   }
 
-  async refreshFile(file: ImageIndexFile, cache: ImageIndexCache) {
-    await this.upsert(file, cache);
+  private replaceRecord(path: string, next: ImageIndexRecord | null) {
+    const previous = this.records.get(path);
+    if (!previous && !next) return;
+    if (next) this.records.set(path, next);
+    else this.records.delete(path);
+    this.snapshot = {
+      totalImages: this.snapshot.totalImages + Number(!!next?.allowed) - Number(!!previous?.allowed),
+      uncompressedImages: this.snapshot.uncompressedImages
+        + Number(!!next?.allowed && !next.processed) - Number(!!previous?.allowed && !previous.processed)
+    };
   }
 
-  async refreshProcessedStates(cache: ImageIndexCache, generation = this.generation) {
-    await this.refreshProcessedStatesForRecords(this.records, cache, generation);
-    if (this.isCurrentGeneration(generation)) {
-      this.recalculateSnapshot();
+  async refreshProcessedStates(cache: ImageIndexCache, paths?: Iterable<string>) {
+    if (!paths) this.refreshAll = true;
+    else for (const path of paths) this.pendingRefresh.add(path);
+    if (this.rebuildingGeneration !== null || (!this.refreshAll && !this.pendingRefresh.size)) return;
+    await this.startRefresh(cache);
+  }
+
+  private startRefresh(cache: ImageIndexCache) {
+    return this.refreshTask ??= this.drainRefreshes(cache, this.generation);
+  }
+
+  private async drainRefreshes(cache: ImageIndexCache, generation: number) {
+    // Collect concurrent Vault callbacks. Events during an await get their own pass.
+    await Promise.resolve();
+    try {
+      while (this.isCurrentGeneration(generation) && (this.refreshAll || this.pendingRefresh.size)) {
+        const paths = this.refreshAll ? new Set(this.records.keys()) : this.pendingRefresh;
+        this.refreshAll = false;
+        this.pendingRefresh = new Set();
+        // A synced cache may have a different case or Unicode spelling.
+        const missing = new Set<string>();
+        for (const path of paths) {
+          if (!this.records.has(path)) missing.add(normalizeVaultPathForComparison(path));
+        }
+        if (missing.size) {
+          for (const path of this.records.keys()) {
+            if (missing.has(normalizeVaultPathForComparison(path))) paths.add(path);
+          }
+        }
+        for (const path of paths) {
+          if (!this.isCurrentGeneration(generation)) return;
+          const record = this.records.get(path);
+          if (!record) continue;
+          const processed = await cache.isFileAlreadyProcessed(record.file);
+          if (!this.isCurrentGeneration(generation)) return;
+          if (record === this.records.get(path) && processed !== record.processed) {
+            this.replaceRecord(path, { ...record, processed });
+          }
+        }
+      }
+    } finally {
+      if (this.isCurrentGeneration(generation)) this.refreshTask = null;
     }
   }
 
@@ -210,19 +280,18 @@ export class ImageIndex {
     return generation === this.generation;
   }
 
-  private createRecord(file: ImageIndexFile): ImageIndexRecord | null {
+  private createRecord(file: ImageIndexFile, scope = this.getScope()): ImageIndexRecord | null {
     if (!file?.path || !file?.extension || !file.stat) {
       return null;
     }
     const extension = file.extension.toLowerCase();
-    if (!this.options.getSupportedExtensions().includes(extension)) {
+    if (!scope.supportedExtensions.includes(extension)) {
       return null;
     }
-    if (isInsideOutputFolder(file.path, this.options.getOutputFolder())) {
+    if (isInsideOutputFolder(file.path, scope.outputFolder)) {
       return null;
     }
-    const allowedRoots = this.options.getAllowedRoots();
-    const allowed = isAllowedByRoots(file.path, allowedRoots);
+    const allowed = isAllowedByRoots(file.path, scope.allowedRoots);
     return {
       path: file.path,
       file,

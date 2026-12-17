@@ -42,7 +42,7 @@
       "desktopCheck": "runtime: codec readiness and settings application",
       "classification": { "desktop": "automated", "android": "automated", "ios": "automated" },
       "capabilities": ["core-services", "wasm-codecs", "mobile-platform-ports"],
-      "mutation": ["reapply normalized runtime settings"],
+      "mutation": ["request codec initialization and reapply normalized runtime settings"],
       "fixtures": ["none"],
       "cleanup": ["restore the session settings snapshot"],
       "portableScenario": "M02-mobile-ports-codecs-limits",
@@ -141,10 +141,52 @@
       "fixtures": ["session cache marker entry", "session cache backup"],
       "cleanup": ["flush and remove only the session-isolated cache tree"],
       "portableScenario": "M07-isolated-cache-lifecycle",
-      "manual": ["Verify the restore dropdown is populated and dispatches restore through touch"],
+      "manual": ["Select a backup, inspect the comparison, cancel once and then explicitly confirm another restore"],
       "skipReasons": {
         "android": "M07 verifies the atomic cache backup/restore backend, not dropdown population or event dispatch.",
         "ios": "M07 verifies the atomic cache backup/restore backend, not dropdown population or event dispatch."
+      }
+    },
+    {
+      "desktopCheck": "settings: cache diagnostics are read-only",
+      "classification": { "desktop": "automated", "android": "partial", "ios": "partial" },
+      "capabilities": ["settings-dom", "atomic-text-cache"],
+      "mutation": ["inspect persisted history and compare its SHA-256"],
+      "fixtures": ["isolated history"],
+      "cleanup": ["close the read-only dialog"],
+      "portableScenario": "M07-isolated-cache-lifecycle",
+      "manual": ["Start and dismiss a history check, then confirm no repair or removal was offered."],
+      "skipReasons": {
+        "android": "M07 verifies counts and unchanged bytes. Inspect touch controls on a device.",
+        "ios": "M07 verifies counts and unchanged bytes. Inspect touch controls on a device."
+      }
+    },
+    {
+      "desktopCheck": "settings: savings by folder and format",
+      "classification": { "desktop": "automated", "android": "partial", "ios": "partial" },
+      "capabilities": ["settings-dom", "image-index"],
+      "mutation": ["compare grouped savings with the dashboard"],
+      "fixtures": ["QA images in multiple folders"],
+      "cleanup": ["close the savings details"],
+      "portableScenario": "M11-mobile-index-stats-refresh",
+      "manual": ["Open savings details in portrait and landscape, including long folder names."],
+      "skipReasons": {
+        "android": "M11 checks both partitions. Verify the layout and scrolling on a device.",
+        "ios": "M11 checks both partitions. Verify the layout and scrolling on a device."
+      }
+    },
+    {
+      "desktopCheck": "settings: last batch report opens without a write action",
+      "classification": { "desktop": "automated", "android": "partial", "ios": "partial" },
+      "capabilities": ["settings-dom", "mobile-touch-dom"],
+      "mutation": ["open the session report"],
+      "fixtures": ["a cached session image"],
+      "cleanup": ["restore the report captured before the QA session"],
+      "portableScenario": "M08-mobile-command-workflows",
+      "manual": ["Open the report in settings and inspect file paths and skip reasons."],
+      "skipReasons": {
+        "android": "M08 checks recorded paths and reasons. Verify the report controls on a device.",
+        "ios": "M08 checks recorded paths and reasons. Verify the report controls on a device."
       }
     },
     {
@@ -265,6 +307,20 @@
       "skipReasons": {}
     },
     {
+      "desktopCheck": "compression: pause, resume, inspect and cancel a manual queue",
+      "classification": { "desktop": "automated", "android": "partial", "ios": "partial" },
+      "capabilities": ["core-services", "mobile-touch-dom"],
+      "mutation": ["pause a manual queue, resume it and repeat with cancellation"],
+      "fixtures": ["processed QA image"],
+      "cleanup": ["finish the queue and close owned dialogs"],
+      "portableScenario": "M08-mobile-command-workflows",
+      "manual": ["Pause an active batch, resume, inspect multiple skip pages and cancel a second paused batch."],
+      "skipReasons": {
+        "android": "M08 checks the queue and cancellation signal. Verify progress and pagination with touch on a device.",
+        "ios": "M08 checks the queue and cancellation signal. Verify progress and pagination with touch on a device."
+      }
+    },
+    {
       "desktopCheck": "compression: background batch compression works without modal workflow",
       "classification": { "desktop": "automated", "android": "automated", "ios": "automated" },
       "capabilities": ["background-compression", "wasm-codecs"],
@@ -349,11 +405,47 @@
       "classification": { "desktop": "automated", "android": "automated", "ios": "automated" },
       "capabilities": ["backup-storage"],
       "mutation": ["delete only session-owned original backups"],
-      "fixtures": ["session backup directory and marker file"],
+      "fixtures": ["session backup directory with a JPEG filename and an unrelated marker file"],
       "cleanup": ["restore backup-path resolver and retain anything without exact session ownership"],
       "portableScenario": "M10-mobile-move-backup",
       "manual": [],
       "skipReasons": {}
+    },
+    {
+      "desktopCheck": "cache: product data stays byte-identical throughout QA",
+      "classification": { "desktop": "automated", "android": "automated", "ios": "automated" },
+      "capabilities": ["atomic-text-cache"],
+      "mutation": ["none"],
+      "fixtures": ["product cache snapshot taken after pending writes settle"],
+      "cleanup": ["compare the product cache with the snapshot before resuming the product session"],
+      "portableScenario": "M07-isolated-cache-lifecycle",
+      "manual": [],
+      "skipReasons": {}
+    },
+    {
+      "desktopCheck": "cleanup: verified test files are released",
+      "classification": { "desktop": "automated", "android": "automated", "ios": "automated" },
+      "capabilities": ["backup-storage"],
+      "mutation": ["remove verified session-owned files"],
+      "fixtures": ["exact session file identities"],
+      "cleanup": ["keep unexpected files and recovery metadata on failure"],
+      "portableScenario": "M07-isolated-cache-lifecycle",
+      "manual": [],
+      "skipReasons": {}
+    },
+    {
+      "desktopCheck": "cleanup: the Vault and image index release this session",
+      "classification": { "desktop": "automated", "android": "partial", "ios": "partial" },
+      "capabilities": ["image-index"],
+      "mutation": ["rebuild the product index after removing test images"],
+      "fixtures": ["images from the current session"],
+      "cleanup": ["verify that the restored image counts exclude the test root"],
+      "portableScenario": "M11-mobile-index-stats-refresh",
+      "manual": ["Confirm the original image totals immediately after cleanup and again after resuming the app"],
+      "skipReasons": {
+        "android": "The mobile runner rebuilds the index. Check for delayed file events after resume on the device.",
+        "ios": "The mobile runner rebuilds the index. Check for delayed file events after resume on the device."
+      }
     },
     {
       "desktopCheck": "settings: force refresh cache completes and leaves index usable",

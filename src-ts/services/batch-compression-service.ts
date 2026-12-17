@@ -1,12 +1,16 @@
 import * as obsidian from "obsidian";
+import { getBatchFiles, getVaultFolders } from "./vault-folders";
 import { t } from "../i18n";
+import { batchReport, confirmCompression, matchesBatchPlan, planCompression, showBatchReport, type BatchPlan, type BatchReport, type BatchReviewHost } from "./batch-review";
 import { ProgressModal, type ProgressModalHost } from "../progress-modal";
 import { normalizeSettings, type LocalImageCompressSettings } from "../settings";
-import { getLogTag, getPluginName, getVaultFolderPath, isPathInsideRoot, normalizeVaultPath, sanitizeErrorForUser } from "../utils";
+import { getLogTag, getPluginName, sanitizeErrorForUser } from "../utils";
 import type { CompressionArtifactContext, CompressionBatchCallback, CompressionBatchResult, CompressionOperationInput, CompressionResult, CompressionValidationResult } from "../types";
 
 export interface CompressionBatchOptions {
   signal?: AbortSignal;
+  plan?: BatchPlan;
+  pause?: { isPaused(): boolean; waitForResume(): Promise<void> };
   logErrors?: boolean;
   onFileStart?: CompressionBatchCallback;
   onAlreadyCompressed?: CompressionBatchCallback;
@@ -16,19 +20,21 @@ export interface CompressionBatchOptions {
   onCompressionSkipped?: CompressionBatchCallback<CompressionResult>;
   onCompressionError?: CompressionBatchCallback<CompressionResult>;
   onError?: CompressionBatchCallback<unknown>;
-  onFatalError?: (error: unknown, total: number) => void | Promise<void>;
+  onReport?: (report: BatchReport) => void;
+  onFatalError?: (error: unknown, total: number, reason: string) => void | Promise<void>;
 }
 
-export interface BatchCompressionHost extends ProgressModalHost {
+export interface BatchCompressionHost extends ProgressModalHost, BatchReviewHost {
   readonly manifest?: { readonly name?: string };
   readonly settings: LocalImageCompressSettings;
   readonly moveService: { readonly moveOperationInProgress: boolean };
+  readonly compressionLimiter: { getLimit(): number };
   readonly cache: {
-    isFileAlreadyProcessed(file: obsidian.TFile): Promise<boolean>;
+    isAcceptingWrites(): boolean;
     addCompressionArtifact(artifact: CompressionArtifactContext): Promise<boolean>;
     createBackup(): Promise<unknown>;
   };
-  readonly compressor: {
+  readonly compressor: BatchReviewHost["compressor"] & {
     compress(file: obsidian.TFile, settings: LocalImageCompressSettings, operation: CompressionOperationInput): Promise<CompressionResult>;
   };
   readonly imageScanner: { getImagesInNote(file: obsidian.TFile): Promise<obsidian.TFile[]> };
@@ -48,7 +54,7 @@ export interface BatchCompressionHost extends ProgressModalHost {
   scheduleStatusBarUpdate(reason?: string): void;
   maybeAutoMoveCompressed(): Promise<void>;
   trackManagedModal<T extends { close: () => void }>(modal: T): T;
-  processBatchCompression(files: obsidian.TFile[], title: string): Promise<void>;
+  processBatchCompression(files: obsidian.TFile[], title: string, review?: boolean): Promise<void>;
   showFolderSelector(folderPaths: string[]): Promise<string | null>;
   compressImagesInFolderPath(folderPath: string, isRecursive?: boolean): Promise<void>;
   filterUnprocessedImageFiles(files: obsidian.TFile[]): Promise<obsidian.TFile[]>;
@@ -59,11 +65,26 @@ export interface BatchCompressionHost extends ProgressModalHost {
 // through the host's thin delegators so instance-level test mocks keep intercepting
 // them; the host contract exposes only capabilities used by this service.
 export class BatchCompressionService {
+  lastReport: BatchReport | null = null;
+
   constructor(private readonly plugin: BatchCompressionHost) {}
 
+  async planBatch(files: obsidian.TFile[]) {
+    return await planCompression(this.plugin, files);
+  }
+
+  async confirmBatch(plan: BatchPlan, title: string) {
+    return await confirmCompression(this.plugin, plan, title);
+  }
+
+  async showLastReport() {
+    await showBatchReport(this.plugin, this.lastReport);
+  }
+
   async runCompressionBatch(files: obsidian.TFile[], options: CompressionBatchOptions = {}): Promise<CompressionBatchResult> {
-    if (this.plugin.moveService.moveOperationInProgress) {
-      new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "notice.compressionDeferredDueToMove")}`);
+    if (this.plugin.moveService.moveOperationInProgress || !this.plugin.cache.isAcceptingWrites()) {
+      const reason = this.plugin.moveService.moveOperationInProgress ? "notice.compressionDeferredDueToMove" : "progress.skipped";
+      new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, reason)}`);
       return {
         compressed: 0,
         processed: 0,
@@ -89,17 +110,18 @@ export class BatchCompressionService {
           console.warn(getLogTag(this.plugin), `Batch ${label} reporting failed:`, error);
         }
       };
-      const reportFatalError = async (error: unknown) => {
+      const reportFatalError = async (error: unknown, reason: string) => {
         if (fatalErrorReported) {
           return;
         }
         fatalErrorReported = true;
         fatalError = error;
-        await runReportingStep("fatal error", async () => await options.onFatalError?.(error, files.length));
+        await runReportingStep("fatal error", async () => await options.onFatalError?.(error, files.length, reason));
         if (options.logErrors) {
-          console.error(getLogTag(this.plugin), "WASM compressor initialization failed:", error);
+          console.error(getLogTag(this.plugin), "Compression batch stopped:", reason, error);
         }
       };
+      const issues: BatchReport["items"] = [];
       let compressed = 0;
       let started = 0;
       let completed = 0;
@@ -136,29 +158,32 @@ export class BatchCompressionService {
             }
             return;
           }
-          const isAlreadyCompressed = await this.plugin.cache.isFileAlreadyProcessed(file);
+          if (options.plan && !matchesBatchPlan(this.plugin, options.plan, file)) {
+            const prior = options.plan.files.get(file);
+            issues.push([prior?.path ?? pathSnapshot, "changed"]);
+            const count = ++completed;
+            skippedValidation++;
+            await runReportingStep("changed source", async () => await options.onValidationSkipped?.(file, count, files.length, {
+              valid: false, error: t(this.plugin.app, "batch.changed"), reason: "changed"
+            }));
+            return;
+          }
+          const validation = await this.plugin.validateFileForCompression(file);
           if (shouldStopBatch()) {
             if (fatalErrorReported) {
               skippedErrors++;
             }
             return;
           }
-          if (isAlreadyCompressed) {
-            const completedProcessed = ++completed;
-            skippedAlreadyCompressed++;
-            await runReportingStep("already compressed", async () => await options.onAlreadyCompressed?.(file, completedProcessed, files.length));
-            return;
-          }
-          const validation = await this.plugin.validateFileForCompression(file);
           if (!validation.valid) {
+            issues.push([pathSnapshot, validation.reason]);
             const completedProcessed = ++completed;
-            skippedValidation++;
-            await runReportingStep("validation skip", async () => await options.onValidationSkipped?.(file, completedProcessed, files.length, validation));
-            return;
-          }
-          if (shouldStopBatch()) {
-            if (fatalErrorReported) {
-              skippedErrors++;
+            if (validation.reason === "already_processed") {
+              skippedAlreadyCompressed++;
+              await runReportingStep("already compressed", async () => await options.onAlreadyCompressed?.(file, completedProcessed, files.length));
+            } else {
+              skippedValidation++;
+              await runReportingStep("validation skip", async () => await options.onValidationSkipped?.(file, completedProcessed, files.length, validation));
             }
             return;
           }
@@ -190,35 +215,65 @@ export class BatchCompressionService {
             await runReportingStep("compression success", async () => await options.onCompressed?.(file, completedProcessed, files.length, result));
             await runReportingStep("image index update", async () => await this.plugin.updateImageIndexForFile(file));
             await runReportingStep("cache update", async () => await options.onCacheUpdated?.(file, completedProcessed, files.length, result));
-          } else if (result.skipReason === "wasm_init_failed") {
-            await reportFatalError(result.error || "WASM compressor initialization failed");
+          } else if (result.skipReason === "wasm_init_failed" || result.skipReason === "insufficient_space") {
+            issues.push([pathSnapshot, result.skipReason]);
+            await reportFatalError(result.error || result.skipReason, result.skipReason);
             skippedErrors++;
           } else if (this.plugin.isSkippableCompressionFailure(result)) {
             await this.plugin.handleSkippedCompression(file, result, settingsSnapshot, pathSnapshot);
+            issues.push([pathSnapshot, result.skipReason ?? "unknown"]);
             const completedProcessed = ++completed;
             skippedValidation++;
             await runReportingStep("compression skip", async () => await options.onCompressionSkipped?.(file, completedProcessed, files.length, result));
           } else {
             const completedProcessed = ++completed;
             skippedErrors++;
+            issues.push([pathSnapshot, result.skipReason ?? "unknown"]);
             await runReportingStep("compression error", async () => await options.onCompressionError?.(file, completedProcessed, files.length, result));
           }
         } catch (error) {
           const completedProcessed = ++completed;
           skippedErrors++;
+          issues.push([pathSnapshot, "unknown"]);
           await runReportingStep("unexpected error", async () => await options.onError?.(file, completedProcessed, files.length, error));
           if (options.logErrors) {
             console.error(getLogTag(this.plugin), `Error: ${file.name}`, error);
           }
         }
       };
-      await Promise.all(files.map((file) => processFile(file)));
+      // Bound validation as well as encoding. Let active commits drain before
+      // releasing external plugin guards for the duration of a manual pause.
+      let next = 0;
+      const worker = async () => {
+        while (next < files.length && !shouldStopBatch() && !options.pause?.isPaused()) {
+          const file = files[next++];
+          if (file) {
+            await processFile(file);
+          }
+        }
+      };
+      const runGroup = async () => {
+        const slots = Math.min(files.length - next, this.plugin.compressionLimiter.getLimit());
+        await Promise.all(Array.from({ length: slots }, worker));
+      };
+      while (next < files.length && !shouldStopBatch()) {
+        if (options.pause?.isPaused()) {
+          await options.pause.waitForResume();
+        } else if (options.pause) {
+          await this.plugin.withCompressionGuards(runGroup);
+        } else {
+          await runGroup();
+        }
+      }
+      if (fatalErrorReported) {
+        skippedErrors += files.length - next;
+      }
 
       if (!this.plugin.isUnloading && compressed > 0) {
         await runReportingStep("cache backup", async () => await this.plugin.cache.createBackup());
         await runReportingStep("settings savings update", async () => await this.plugin.updateSavingsIndicatorInSettings());
       }
-      return {
+      const summary = {
         compressed,
         processed: completed,
         skippedAlreadyCompressed,
@@ -227,6 +282,12 @@ export class BatchCompressionService {
         cancelled: isCancelled(),
         ...(fatalError ? { fatalError } : {})
       };
+      if (!this.plugin.isUnloading) {
+        const report = batchReport(summary, files.length, issues);
+        this.lastReport = report;
+        this.runPresentationStep("batch report", () => options.onReport?.(report));
+      }
+      return summary;
     } finally {
       this.plugin.compressionWorkflowsInFlight--;
     }
@@ -272,83 +333,81 @@ export class BatchCompressionService {
       console.warn(getLogTag(this.plugin), `Batch ${label} failed:`, error);
     }
   }
-  async processBatchCompression(files: obsidian.TFile[], title: string) {
-    const result = await this.plugin.withCompressionGuards(
-      async () => {
-        const progressModal = this.plugin.trackManagedModal(new ProgressModal(this.plugin, title));
-        const abortController = new AbortController();
-        let fatalError: unknown = null;
-        let batchResult: CompressionBatchResult | null = null;
-        progressModal.setAbortController(abortController);
-        progressModal.open();
-        progressModal.updateProgress(0, files.length, t(this.plugin.app, "progress.start"));
-        try {
-          batchResult = await this.plugin.runCompressionBatch(files, {
-            signal: abortController.signal,
-            onFileStart: async (file) => {
-              progressModal.setStatus(`${t(this.plugin.app, "progress.processing")}: ${file.name}`);
-            },
-            onAlreadyCompressed: async (file, processed, total) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skippedAlready")}: ${file.name}`);
-            },
-            onValidationSkipped: async (file, processed, total) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
-            },
-            onCompressed: async (file, processed, total, compressionResult) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.compressed")} (${compressionResult?.savings ?? 0}%): ${file.name}`);
-            },
-            onCompressionSkipped: async (file, processed, total) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
-            },
-            onCompressionError: async (file, processed, total) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
-            },
-            onError: async (file, processed, total) => {
-              progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.error")}: ${file.name}`);
-            },
-            onFatalError: async (error) => {
-              fatalError = error;
-              const errorMessage = `${t(this.plugin.app, "warning.wasmInitFailed")}: ${sanitizeErrorForUser(error)}`;
-              progressModal.setError(errorMessage);
-              new obsidian.Notice(`${getPluginName(this.plugin)}: ${errorMessage}`);
-            }
-          });
-        } catch (error) {
+  async processBatchCompression(files: obsidian.TFile[], title: string, review = false) {
+    const plan = review ? await this.planBatch(files) : null;
+    if (plan && (!await this.confirmBatch(plan, title) || this.plugin.isUnloading)) return;
+    const progressModal = this.plugin.trackManagedModal(new ProgressModal(this.plugin, title));
+    const abortController = new AbortController();
+    let fatalError: unknown = null;
+    let batchResult: CompressionBatchResult | null = null;
+    let openReport: (() => Promise<void>) | undefined;
+    progressModal.setAbortController(abortController, true);
+    progressModal.open();
+    progressModal.updateProgress(0, files.length, t(this.plugin.app, "progress.start"));
+    try {
+      batchResult = await this.plugin.runCompressionBatch(files, {
+        signal: abortController.signal,
+        pause: progressModal,
+        onReport: (report) => {
+          if (report.items.length) openReport = async () => await showBatchReport(this.plugin, report);
+        },
+        ...(plan ? { plan } : {}),
+        onFileStart: async (file) => {
+          progressModal.setStatus(`${t(this.plugin.app, "progress.processing")}: ${file.name}`);
+        },
+        onAlreadyCompressed: async (file, processed, total) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skippedAlready")}: ${file.name}`);
+        },
+        onValidationSkipped: async (file, processed, total) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
+        },
+        onCompressed: async (file, processed, total, compressionResult) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.compressed")} (${compressionResult?.savings ?? 0}%): ${file.name}`);
+        },
+        onCompressionSkipped: async (file, processed, total) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
+        },
+        onCompressionError: async (file, processed, total) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.skipped")}: ${file.name}`);
+        },
+        onError: async (file, processed, total) => {
+          progressModal.updateProgress(processed, total, `${t(this.plugin.app, "progress.error")}: ${file.name}`);
+        },
+        onFatalError: async (error, _total, reason) => {
           fatalError = error;
-          const errorMessage = `${t(this.plugin.app, "progress.error")}: ${sanitizeErrorForUser(error)}`;
+          const errorMessage = reason === "insufficient_space" ? t(this.plugin.app, "space.insufficient")
+            : `${t(this.plugin.app, "warning.wasmInitFailed")}: ${sanitizeErrorForUser(error)}`;
           progressModal.setError(errorMessage);
           new obsidian.Notice(`${getPluginName(this.plugin)}: ${errorMessage}`);
-          console.error(getLogTag(this.plugin), "Batch compression failed unexpectedly:", error);
         }
-        if (!fatalError && batchResult) {
-          try {
-            if (batchResult.cancelled) {
-              progressModal.setCancelled(`${t(this.plugin.app, "progress.cancelled")} ${batchResult.compressed}/${files.length}`);
-            } else {
-              progressModal.setCompleted(`${t(this.plugin.app, "progress.completed")} ${batchResult.compressed}/${files.length}`);
-            }
-          } catch (error) {
-            console.warn(getLogTag(this.plugin), "Batch completion presentation failed:", error);
-          }
+      });
+    } catch (error) {
+      fatalError = error;
+      const errorMessage = `${t(this.plugin.app, "progress.error")}: ${sanitizeErrorForUser(error)}`;
+      progressModal.setError(errorMessage);
+      new obsidian.Notice(`${getPluginName(this.plugin)}: ${errorMessage}`);
+      console.error(getLogTag(this.plugin), "Batch compression failed unexpectedly:", error);
+    }
+    if (!fatalError && batchResult) {
+      try {
+        if (batchResult.cancelled) {
+          progressModal.setCancelled(`${t(this.plugin.app, "progress.cancelled")} ${batchResult.compressed}/${files.length}`);
+        } else {
+          progressModal.setCompleted(`${t(this.plugin.app, "progress.completed")} ${batchResult.compressed}/${files.length}`);
         }
-        return batchResult || {
-          compressed: 0,
-          processed: 0,
-          skippedAlreadyCompressed: 0,
-          skippedValidation: 0,
-          skippedErrors: files.length,
-          cancelled: abortController.signal.aborted
-        };
+      } catch (error) {
+        console.warn(getLogTag(this.plugin), "Batch completion presentation failed:", error);
       }
-    );
+    }
     if (!this.plugin.isUnloading) {
+      if (batchResult && openReport) progressModal.offerReport(openReport);
       try {
         await this.plugin.statusBarController.update();
       } catch (error) {
         console.warn(getLogTag(this.plugin), "Post-batch status bar update failed:", error);
       }
     }
-    if (result?.compressed > 0) {
+    if (batchResult && batchResult.compressed > 0) {
       await this.plugin.maybeAutoMoveCompressed();
     }
   }
@@ -358,15 +417,15 @@ export class BatchCompressionService {
       new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "command.compressInNote")}`);
       return;
     }
-    const images = await this.plugin.imageScanner.getImagesInNote(activeFile);
+    const images = await this.plugin.filterUnprocessedImageFiles(await this.plugin.imageScanner.getImagesInNote(activeFile));
     if (images.length === 0) {
       new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "stats.uncompressed.name")}`);
       return;
     }
-    await this.plugin.processBatchCompression(images, t(this.plugin.app, "command.compressInNote"));
+    await this.plugin.processBatchCompression(images, t(this.plugin.app, "command.compressInNote"), true);
   }
   async compressImagesInFolder() {
-    const folders = this.plugin.app.vault.getAllLoadedFiles().filter((file): file is obsidian.TFolder => file instanceof obsidian.TFolder);
+    const folders = getVaultFolders(this.plugin.app);
     if (folders.length === 0) {
       new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "folders.noneInVault")}`);
       return;
@@ -381,26 +440,12 @@ export class BatchCompressionService {
     await this.plugin.compressImagesInFolderPath("/", true);
   }
   async compressImagesInFolderPath(folderPath: string, isRecursive = false) {
-    const allFiles = this.plugin.app.vault.getFiles();
-    let targetFiles;
-    if (folderPath === "/") {
-      targetFiles = allFiles;
-    } else {
-      targetFiles = allFiles.filter((file) => {
-        if (isRecursive) {
-          const normalizedFolderPath = normalizeVaultPath(folderPath).replace(/^\/+|\/+$/g, "");
-          return isPathInsideRoot(file.path, normalizedFolderPath);
-        } else {
-          const normalizedFolderPath = normalizeVaultPath(folderPath).replace(/^\/+|\/+$/g, "");
-          return getVaultFolderPath(file.path) === normalizedFolderPath;
-        }
-      });
-    }
+    const targetFiles = getBatchFiles(this.plugin.app, folderPath, isRecursive);
     const imageFiles = await this.plugin.filterUnprocessedImageFiles(targetFiles);
     if (imageFiles.length === 0) {
       new obsidian.Notice(`${this.plugin.manifest?.name || "Local Image Compress"}: ${t(this.plugin.app, "stats.uncompressed.name")}`);
       return;
     }
-    await this.plugin.processBatchCompression(imageFiles, t(this.plugin.app, "command.compressAll"));
+    await this.plugin.processBatchCompression(imageFiles, t(this.plugin.app, "command.compressAll"), true);
   }
 }

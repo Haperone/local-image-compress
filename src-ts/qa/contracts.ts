@@ -1,4 +1,14 @@
-import type { LocalImageCompressSettings } from "../settings";
+// QA overrides may shadow inherited methods or pre-existing instance overrides.
+export function capturePropertyRestorer<T extends object>(target: T, key: keyof T): () => void {
+  const descriptor = Object.getOwnPropertyDescriptor(target, key);
+  return () => {
+    if (descriptor) {
+      Object.defineProperty(target, key, descriptor);
+    } else if (!Reflect.deleteProperty(target, key)) {
+      throw new Error(`Could not restore inherited method ${String(key)}`);
+    }
+  };
+}
 
 export const MOBILE_QA_COMMAND_ID = "run-mobile-runtime-qa";
 export const MOBILE_QA_BRIDGE_KEY = "__LIC_MOBILE_QA_RUN__";
@@ -158,14 +168,6 @@ export interface MobileQaBridge {
   report(sessionId: string): Promise<MobileQaReport>;
   latestReport(): Promise<MobileQaReport | null>;
   cancel(sessionId: string, reason: string): Promise<void>;
-}
-
-export function cloneSettings(settings: LocalImageCompressSettings): LocalImageCompressSettings {
-  return {
-    ...settings,
-    pngQuality: { ...settings.pngQuality },
-    allowedRoots: [...settings.allowedRoots]
-  };
 }
 
 export function getMobileQaStorageRoot(pluginDirectory: string): string {

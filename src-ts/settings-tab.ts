@@ -1,13 +1,27 @@
 import * as obsidian from "obsidian";
 import { requireApiVersion } from "obsidian";
 import type { BackupStoragePaths } from "./backup-storage";
+import { addBackupOptions, confirmCacheRestore, showCacheDiagnostics, type InspectionHost } from "./ui/cache-review";
+import { SavingsView, showSavingsBreakdown, type SavingsDisplay } from "./ui/savings";
+import type { CacheRestorePreview } from "./services/cache-backup-store";
+import { getVaultFolders } from "./services/vault-folders";
 import { t } from "./i18n";
 import type { PlatformPorts } from "./platform";
 import type { LocalImageCompressSettings } from "./settings";
-import { getActiveDocumentForApp, getActiveWindowForApp, getLogTag, getPluginName, isValidOutputFolder, normalizeOutputFolder } from "./utils";
+import { getActiveDocumentForApp, getActiveWindowForApp, getLogTag, getPluginName, isValidOutputFolder, normalizeOutputFolder, vaultPathsEqual } from "./utils";
 import type { SavingsSnapshot, StatsSnapshot, TimerHandle } from "./types";
 
 type ManagedModal = { close: () => void };
+
+function setSliderValue(slider: obsidian.SliderComponent, value: number) {
+  slider.setValue(value);
+  // Obsidian 1.13.1 and later show the value inline.
+  if (!requireApiVersion("1.13.1")) {
+    const legacy: { setDynamicTooltip?(): void } = slider;
+    legacy.setDynamicTooltip?.();
+  }
+  return slider;
+}
 
 export interface FolderSuggestModalHost {
   app: obsidian.App;
@@ -17,33 +31,27 @@ export interface FolderSuggestModalHost {
 }
 
 export interface SettingsTabHost extends obsidian.Plugin, FolderSuggestModalHost {
+  readonly isUnloading: boolean;
   settings: LocalImageCompressSettings;
   backgroundCompressionService: {
     AUTO_BACKGROUND_THRESHOLD: number;
     USER_INACTIVITY_THRESHOLD: number;
   };
-  cache: {
+  yieldToUi(): Promise<void>;
+  cache: InspectionHost["cache"] & {
     clearCache(): Promise<boolean>;
     getAvailableBackups(): Promise<string[]>;
-    restoreFromBackup(backupFileName: string): Promise<boolean>;
+    previewRestore(backupFileName: string): Promise<CacheRestorePreview>;
+    restoreFromBackup(backupFileName: string, preview: CacheRestorePreview): Promise<boolean>;
   };
+  batchCompressionService: { showLastReport(): Promise<void> };
   compressor: {
     getWasmInitError?(): unknown;
   };
   moveService: {
     moveCompressedToFiles(): Promise<void>;
   };
-  savingsCalculator: {
-    calculateSpaceSavings(): Promise<SavingsSnapshot>;
-    validateSavingsData(savings: unknown): savings is SavingsSnapshot;
-    formatTooltipData(savings: SavingsSnapshot | null | undefined): {
-      originalFormatted: string;
-      currentFormatted: string;
-      savedFormatted: string;
-      estimatedIndicator: string;
-      estimatedText: string;
-    };
-  };
+  savingsCalculator: SavingsDisplay;
   statusBarController: {
     update(): Promise<void>;
   };
@@ -57,6 +65,7 @@ export interface SettingsTabHost extends obsidian.Plugin, FolderSuggestModalHost
   saveSettings(): Promise<void>;
   showCacheBackupsList(): Promise<void>;
   trackManagedModal<T extends ManagedModal>(modal: T): T;
+  scheduleElementFocus(target: HTMLElement): void;
 }
 
 type OwnedAnimationFrame = {
@@ -68,6 +77,7 @@ type OwnedAnimationFrame = {
 type DeclarativeControlKey =
   | "jpegQuality"
   | "outputFolder"
+  | "resourceSaver"
   | "autoCompressNewFiles"
   | "autoBackgroundCompression"
   | "autoBackgroundThreshold"
@@ -125,16 +135,14 @@ export class SettingsTab extends obsidian.PluginSettingTab {
   private _declarativeBackupsLoad: Promise<void> | null;
   private _declarativeBackupSetting: obsidian.Setting | null;
   private readonly _ownedAnimationFrames: Set<OwnedAnimationFrame>;
-  _renderRootsCleanups: Array<() => void>;
-  _savingsTooltipCleanups: Array<() => void>;
-  _savingsTooltipDocuments: Set<Document>;
+  private rootListeners: obsidian.Component | null = null;
+  private readonly savingsView = new SavingsView(this);
   currentStatsSnapshot: StatsSnapshot | null;
   cacheStatsElement: HTMLElement | null;
   uncompressedStatsElement: HTMLElement | null;
   compressedFilesCountElement: HTMLElement | null;
   savingsHostElement: HTMLElement | null;
   saveSettingsDebounceTimer: TimerHandle | null;
-  saveSettingsDebounceWindow: Window | null;
   updateStats!: () => Promise<void>;
 
   constructor(app: obsidian.App, plugin: SettingsTabHost) {
@@ -154,16 +162,12 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     this._declarativeBackupsLoad = null;
     this._declarativeBackupSetting = null;
     this._ownedAnimationFrames = new Set();
-    this._renderRootsCleanups = [];
-    this._savingsTooltipCleanups = [];
-    this._savingsTooltipDocuments = new Set();
     this.currentStatsSnapshot = null;
     this.cacheStatsElement = null;
     this.uncompressedStatsElement = null;
     this.compressedFilesCountElement = null;
     this.savingsHostElement = null;
     this.saveSettingsDebounceTimer = null;
-    this.saveSettingsDebounceWindow = null;
   }
   requestRerenderAfterCurrentRender() {
     if (this._isDisposed || !this._isRendering) {
@@ -230,58 +234,42 @@ export class SettingsTab extends obsidian.PluginSettingTab {
   getActiveWindow() {
     return getActiveWindowForApp(this.app) || window;
   }
-  setWindowTimeout(
-    callback: (...args: never[]) => unknown,
-    delay: number,
-    ownerWindow: Window = this.containerEl?.win || this.getActiveWindow()
-  ) {
-    return ownerWindow.setTimeout(callback, delay);
+  // Persistence must survive closing a pop-out. UI frames still use their owning window.
+  setWindowTimeout(callback: (...args: never[]) => unknown, delay: number) {
+    return window.setTimeout(callback, delay);
   }
-  clearWindowTimeout(
-    timer: TimerHandle | null | undefined,
-    ownerWindow: Window = this.containerEl?.win || this.getActiveWindow()
-  ) {
+  clearWindowTimeout(timer: TimerHandle | null | undefined) {
     if (timer === null || timer === undefined) {
       return;
     }
-    ownerWindow.clearTimeout(timer as number);
+    window.clearTimeout(timer as number);
   }
   flushPendingSaveSettings() {
     if (!this.saveSettingsDebounceTimer) {
       return;
     }
     try {
-      this.clearWindowTimeout(
-        this.saveSettingsDebounceTimer,
-        this.saveSettingsDebounceWindow || this.containerEl?.win || this.getActiveWindow()
-      );
+      this.clearWindowTimeout(this.saveSettingsDebounceTimer);
     } catch (error) {
       console.debug(getLogTag(this), "Settings debounce timer cleanup failed (non-critical)", error);
     }
     this.saveSettingsDebounceTimer = null;
-    this.saveSettingsDebounceWindow = null;
     this.plugin.saveSettings().catch((error: unknown) => {
       console.error(getLogTag(this), "Settings save during close failed:", error);
     });
   }
   debouncedSaveSettings(delayMs = 300, afterSave: (() => void) | null = null) {
     if (this.saveSettingsDebounceTimer) {
-      this.clearWindowTimeout(
-        this.saveSettingsDebounceTimer,
-        this.saveSettingsDebounceWindow || this.containerEl?.win || this.getActiveWindow()
-      );
+      this.clearWindowTimeout(this.saveSettingsDebounceTimer);
     }
-    const ownerWindow = this.containerEl?.win || this.getActiveWindow();
-    this.saveSettingsDebounceWindow = ownerWindow;
     this.saveSettingsDebounceTimer = this.setWindowTimeout(() => {
       this.saveSettingsDebounceTimer = null;
-      this.saveSettingsDebounceWindow = null;
       this.plugin.saveSettings()
         .then(() => afterSave?.())
         .catch((error) => {
           console.error(getLogTag(this), "Settings save failed:", error);
         });
-    }, delayMs, ownerWindow);
+    }, delayMs);
   }
   showSettingsOperationError(error: unknown, context: string, noticeKey = "notice.operationFailed") {
     console.error(getLogTag(this), context, error);
@@ -312,23 +300,11 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     }
   }
   getSavingsBarWidths(savings: SavingsSnapshot) {
-    const originalSize = Number.isFinite(savings.originalSize) && savings.originalSize > 0 ? savings.originalSize : 0;
-    const savedSize = Number.isFinite(savings.savedSize) && savings.savedSize > 0 ? savings.savedSize : 0;
-    const savedWidth = originalSize > 0 ? Math.min(100, Math.max(0, (savedSize / originalSize) * 100)) : 0;
-    return {
-      savedWidth,
-      currentWidth: Math.max(0, 100 - savedWidth)
-    };
+    return this.savingsView.getSavingsBarWidths(savings);
   }
   cleanupRenderRoots() {
-    for (const cleanup of this._renderRootsCleanups || []) {
-      try {
-        cleanup();
-      } catch (error) {
-        console.debug(getLogTag(this), "Allowed roots cleanup failed (non-critical)", error);
-      }
-    }
-    this._renderRootsCleanups = [];
+    this.rootListeners?.unload();
+    this.rootListeners = null;
   }
   requestWindowAnimationFrame(
     callback: FrameRequestCallback | (() => void),
@@ -361,7 +337,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     }
     return ownedFrame;
   }
-  private cancelOwnedAnimationFrame(frame: OwnedAnimationFrame | null) {
+  cancelOwnedAnimationFrame(frame: OwnedAnimationFrame | null) {
     if (!frame || !this._ownedAnimationFrames.delete(frame)) {
       return;
     }
@@ -440,6 +416,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       link.createSpan({ text: label });
     };
     addLink("https://buymeacoffee.com/haperone", "coffee", "Buy me a coffee", "tiny-local-support-link--coffee");
+    addLink("https://ko-fi.com/haperone", "heart", "Ko-fi", "tiny-local-support-link--kofi");
     addLink("https://t.me/sup_plug_lic_bot", "send", "Support", "tiny-local-support-link--telegram");
   }
   private isRenderCurrent(generation: number, containerEl: HTMLElement) {
@@ -457,35 +434,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     }
   }
   cleanupSavingsTooltips() {
-    for (const cleanup of this._savingsTooltipCleanups || []) {
-      try {
-        cleanup();
-      } catch (error) {
-        console.debug(getLogTag(this), "Savings tooltip cleanup failed:", error);
-      }
-    }
-    this._savingsTooltipCleanups = [];
-    try {
-      const documents = new Set([this.getActiveDocument(), ...(this._savingsTooltipDocuments || [])]);
-      for (const activeDocument of documents) {
-        const wrappers = Array.from(activeDocument?.querySelectorAll?.(".tiny-local-savings-tooltip-wrapper") || []);
-        for (const wrapper of wrappers) {
-          wrapper.parentElement?.removeChild(wrapper);
-        }
-        const contents = Array.from(activeDocument?.querySelectorAll?.(".tiny-local-savings-tooltip") || []);
-        for (const content of contents) {
-          const parent = content.parentElement;
-          if (parent?.classList?.contains?.("tiny-local-savings-tooltip-wrapper")) {
-            parent.parentElement?.removeChild(parent);
-          } else {
-            parent?.removeChild(content);
-          }
-        }
-      }
-      this._savingsTooltipDocuments?.clear?.();
-    } catch (error) {
-      console.debug(getLogTag(this), "Savings tooltip DOM cleanup failed:", error);
-    }
+    this.savingsView.cleanupSavingsTooltips();
   }
   dispose() {
     this._isVisible = false;
@@ -610,23 +559,20 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       && this._usesDeclarativeSettings;
   }
   private async loadDeclarativeBackups(sessionId: number) {
-    let shouldRefresh = false;
     try {
       const backups = await this.plugin.cache.getAvailableBackups();
       if (!this.isDeclarativeLoadCurrent(sessionId)) {
         return;
       }
       this._declarativeBackups = backups;
-      shouldRefresh = true;
     } catch (error) {
       if (!this.isDeclarativeLoadCurrent(sessionId)) {
         return;
       }
       console.error(getLogTag(this), "Declarative cache-backup list load failed:", error);
       this._declarativeBackups = [];
-      shouldRefresh = true;
     }
-    if (shouldRefresh && this._declarativeBackupSetting) {
+    if (this._declarativeBackupSetting) {
       this._declarativeBackupSetting.setDisabled(false);
       this.configureCacheRestoreSetting(this._declarativeBackupSetting);
     }
@@ -636,6 +582,8 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     switch (controlKey) {
       case "outputFolder":
         return this.plugin.getOutputFolder();
+      case "resourceSaver":
+        return this.plugin.settings.resourceSaver === true;
       case "jpegQuality":
       case "autoCompressNewFiles":
       case "autoBackgroundCompression":
@@ -659,6 +607,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
         }
         this.plugin.settings.outputFolder = normalizeOutputFolder(value.trim() || "Compressed");
         break;
+      case "resourceSaver":
       case "autoCompressNewFiles":
       case "autoBackgroundCompression":
       case "autoBackupsRetentionEnabled":
@@ -806,6 +755,11 @@ export class SettingsTab extends obsidian.PluginSettingTab {
             desc: t(this.plugin.app, "auto.move.threshold.desc"),
             visible: () => this.plugin.settings.autoMoveCompressedEnabled,
             control: { type: "slider", key: "autoMoveCompressedThreshold", min: 1, max: 1000, step: 1, defaultValue: 50 }
+          },
+          {
+            name: t(this.plugin.app, "resource.name"),
+            desc: t(this.plugin.app, "resource.desc"),
+            control: { type: "toggle", key: "resourceSaver", defaultValue: false }
           }
         ]
       },
@@ -818,8 +772,21 @@ export class SettingsTab extends obsidian.PluginSettingTab {
             render: render((setting) => this.configureUncompressedStatsSetting(setting))
           },
           {
+            name: t(this.plugin.app, "stats.groups"),
+            render: render((setting) => this.configureSavingsSetting(setting))
+          },
+          {
             name: t(this.plugin.app, "stats.cache.name"),
             render: render((setting) => this.configureCacheStatsSetting(setting))
+          },
+          {
+            name: t(this.plugin.app, "diagnostics.title"),
+            desc: t(this.plugin.app, "diagnostics.desc"),
+            render: render((setting) => this.configureDiagnosticsSetting(setting))
+          },
+          {
+            name: t(this.plugin.app, "batch.report"),
+            render: render((setting) => this.configureBatchReportSetting(setting))
           }
         ]
       },
@@ -927,10 +894,12 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     }
     this.currentStatsSnapshot = statsSnapshot;
     
-    // Function to update statistics
+    // A previous refresh can still be reading files when a newer one finishes.
+    let latestRefresh = 0;
     this.updateStats = async () => {
+      const request = ++latestRefresh;
       const stats = await this.plugin.getStatsSnapshot();
-      if (!this.isRenderCurrent(renderGeneration, containerEl)) {
+      if (request !== latestRefresh || !this.isRenderCurrent(renderGeneration, containerEl)) {
         return;
       }
       await this.applyStatsSnapshot(stats);
@@ -1012,10 +981,15 @@ export class SettingsTab extends obsidian.PluginSettingTab {
         .setName(t(this.plugin.app, "quality.png.name"))
         .setDesc(t(this.plugin.app, "quality.png.desc"))
     );
-    new obsidian.Setting(containerEl).setName(t(this.plugin.app, "quality.jpeg.name")).setDesc(t(this.plugin.app, "quality.jpeg.desc")).addSlider((slider) => slider.setLimits(1, 95, 1).setValue(this.plugin.settings.jpegQuality).setDynamicTooltip().onChange((value) => {
-      this.plugin.settings.jpegQuality = value;
-      this.debouncedSaveSettings();
-    }));
+    new obsidian.Setting(containerEl)
+      .setName(t(this.plugin.app, "quality.jpeg.name"))
+      .setDesc(t(this.plugin.app, "quality.jpeg.desc"))
+      .addSlider((slider) => setSliderValue(slider.setLimits(1, 95, 1), this.plugin.settings.jpegQuality)
+        .onChange((value) => {
+          this.plugin.settings.jpegQuality = value;
+          this.debouncedSaveSettings();
+        })
+      );
 
     // Button: open image backups folder
     // Removed from "Cache backups" section — moved to "Move compressed files"
@@ -1034,6 +1008,9 @@ export class SettingsTab extends obsidian.PluginSettingTab {
         rootsListEl.createDiv({ text: t(this.plugin.app, "paths.allowedRoots.empty"), cls: "setting-item-description" });
         return;
       }
+      const listeners = new obsidian.Component();
+      listeners.load();
+      this.rootListeners = listeners;
       const list = rootsListEl.createDiv();
       this.plugin.settings.allowedRoots.forEach((root: string) => {
         const removeLabel = t(this.plugin.app, "paths.allowedRoots.pill.remove");
@@ -1042,6 +1019,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
         pill.title = removeLabel;
         pill.setAttribute("aria-label", `${removeLabel}: ${root}`);
         const removeRoot = () => {
+          if (!isCurrent() || this.rootListeners !== listeners) return;
           const rootIndex = this.plugin.settings.allowedRoots.indexOf(root);
           if (rootIndex === -1) {
             return;
@@ -1057,23 +1035,20 @@ export class SettingsTab extends obsidian.PluginSettingTab {
               console.error(getLogTag(this), "Allowed root removal failed:", error);
             });
         };
-        pill.addEventListener("click", removeRoot);
-        this._renderRootsCleanups.push(() => pill.removeEventListener("click", removeRoot));
+        listeners.registerDomEvent(pill, "click", removeRoot);
       });
     };
 
     rootsSetting.addButton((btn) =>
       btn.setButtonText(t(this.plugin.app, "common.add")).onClick(async () => {
-        const folders = this.app.vault.getAllLoadedFiles()
-          .filter((f) => f instanceof obsidian.TFolder)
-          .map((f) => f.path);
+        const folders = getVaultFolders(this.app).map((folder) => folder.path);
         const modal = this.plugin.trackManagedModal(new AllowedRootsFolderSuggestModal(this.plugin, folders, async (chosen) => {
           const normalized = this.normalizeAllowedRootSelection(chosen);
           if (normalized === null) {
             new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "paths.allowedRoots.cannotAddRoot")}`);
             return;
           }
-          if (!this.plugin.settings.allowedRoots.includes(normalized)) {
+          if (!this.plugin.settings.allowedRoots.some((root) => vaultPathsEqual(root, normalized))) {
             this.plugin.settings.allowedRoots.push(normalized);
             await this.plugin.saveSettings();
             if (isCurrent()) {
@@ -1136,10 +1111,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       }
     }));
     const thresholdRow = new obsidian.Setting(containerEl).setName(t(this.plugin.app, "auto.bg.threshold.name")).setDesc(t(this.plugin.app, "auto.bg.threshold.desc"));
-    thresholdRow.addSlider((slider) => slider
-      .setLimits(10, 1000, 5)
-      .setValue(this.plugin.settings.autoBackgroundThreshold)
-      .setDynamicTooltip()
+    thresholdRow.addSlider((slider) => setSliderValue(slider.setLimits(10, 1000, 5), this.plugin.settings.autoBackgroundThreshold)
       .onChange((value) => {
         this.plugin.settings.autoBackgroundThreshold = value;
         this.plugin.backgroundCompressionService.AUTO_BACKGROUND_THRESHOLD = value;
@@ -1148,10 +1120,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     );
     this.applySubsettingVisibility(this.plugin.settings.autoBackgroundCompression, thresholdRow);
     const inactivityRow = new obsidian.Setting(containerEl).setName(t(this.plugin.app, "auto.bg.inactivity.name")).setDesc(t(this.plugin.app, "auto.bg.inactivity.desc"));
-    inactivityRow.addSlider((slider) => slider
-      .setLimits(1, 60, 1)
-      .setValue(this.plugin.settings.inactivityThresholdMinutes)
-      .setDynamicTooltip()
+    inactivityRow.addSlider((slider) => setSliderValue(slider.setLimits(1, 60, 1), this.plugin.settings.inactivityThresholdMinutes)
       .onChange((value) => {
         this.plugin.settings.inactivityThresholdMinutes = value;
         this.plugin.backgroundCompressionService.USER_INACTIVITY_THRESHOLD = value * 60 * 1000;
@@ -1170,10 +1139,7 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       }
     }));
     const retentionRow = new obsidian.Setting(containerEl).setName(t(this.plugin.app, "auto.retention.days.name")).setDesc(t(this.plugin.app, "auto.retention.days.desc"));
-    retentionRow.addSlider((slider) => slider
-      .setLimits(1, 365, 1)
-      .setValue(this.plugin.settings.autoBackupsRetentionDays)
-      .setDynamicTooltip()
+    retentionRow.addSlider((slider) => setSliderValue(slider.setLimits(1, 365, 1), this.plugin.settings.autoBackupsRetentionDays)
       .onChange((value) => {
         this.plugin.settings.autoBackupsRetentionDays = value;
         this.debouncedSaveSettings();
@@ -1191,16 +1157,18 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       }
     }));
     const autoMoveRow = new obsidian.Setting(containerEl).setName(t(this.plugin.app, "auto.move.threshold.name")).setDesc(t(this.plugin.app, "auto.move.threshold.desc"));
-    autoMoveRow.addSlider((slider) => slider
-      .setLimits(1, 1000, 1)
-      .setValue(this.plugin.settings.autoMoveCompressedThreshold)
-      .setDynamicTooltip()
+    autoMoveRow.addSlider((slider) => setSliderValue(slider.setLimits(1, 1000, 1), this.plugin.settings.autoMoveCompressedThreshold)
       .onChange((value) => {
         this.plugin.settings.autoMoveCompressedThreshold = value;
         this.debouncedSaveSettings();
       })
     );
     this.applySubsettingVisibility(this.plugin.settings.autoMoveCompressedEnabled, autoMoveRow);
+    new obsidian.Setting(containerEl)
+      .setName(t(this.plugin.app, "resource.name"))
+      .setDesc(t(this.plugin.app, "resource.desc"))
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.resourceSaver === true)
+        .onChange(async (value) => await this.setControlValue("resourceSaver", value)));
   }
   private configureUncompressedStatsSetting(setting: obsidian.Setting) {
     const statsSnapshot = this.currentStatsSnapshot;
@@ -1251,15 +1219,40 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       });
     }));
   }
+  private configureSavingsSetting(setting: obsidian.Setting) {
+    setting.settingEl.addClass("tiny-local-savings-details");
+    setting.addButton((button) => button.setButtonText(t(this.plugin.app, "review.show")).onClick(async () => {
+      await this.runButtonTask(button, "review.show", "common.processing", async () => await showSavingsBreakdown(this.plugin));
+    }));
+  }
+  private configureBatchReportSetting(setting: obsidian.Setting) {
+    setting.settingEl.addClass("tiny-local-batch-report");
+    setting.addButton((button) => button.setButtonText(t(this.plugin.app, "review.show")).onClick(async () => {
+      await this.runButtonTask(button, "review.show", "common.processing", async () => await this.plugin.batchCompressionService.showLastReport());
+    }));
+  }
+  private configureDiagnosticsSetting(setting: obsidian.Setting) {
+    setting.settingEl.addClass("tiny-local-cache-check");
+    setting.addButton((button) => button.setButtonText(t(this.plugin.app, "diagnostics.check")).onClick(async () => {
+      await this.runButtonTask(button, "diagnostics.check", "common.processing", async () => await showCacheDiagnostics(this.plugin));
+    }));
+  }
   renderStatsSection(containerEl: HTMLElement, statsSnapshot: StatsSnapshot) {
     this.currentStatsSnapshot = statsSnapshot;
     this.renderSection(containerEl, "section.stats");
     this.configureUncompressedStatsSetting(
       new obsidian.Setting(containerEl).setName(t(this.plugin.app, "stats.uncompressed.name"))
     );
+    this.configureSavingsSetting(new obsidian.Setting(containerEl).setName(t(this.plugin.app, "stats.groups")));
     this.configureCacheStatsSetting(
       new obsidian.Setting(containerEl).setName(t(this.plugin.app, "stats.cache.name"))
     );
+    this.configureDiagnosticsSetting(
+      new obsidian.Setting(containerEl)
+        .setName(t(this.plugin.app, "diagnostics.title"))
+        .setDesc(t(this.plugin.app, "diagnostics.desc"))
+    );
+    this.configureBatchReportSetting(new obsidian.Setting(containerEl).setName(t(this.plugin.app, "batch.report")));
   }
   private configureMoveSetting(setting: obsidian.Setting) {
     const statsSnapshot = this.currentStatsSnapshot;
@@ -1342,26 +1335,33 @@ export class SettingsTab extends obsidian.PluginSettingTab {
       return;
     }
     setting.setDesc(`${t(this.plugin.app, "backups.cache.available")} ${backups.length}`).addDropdown((dropdown) => {
-      dropdown.addOption("", t(this.plugin.app, "backups.cache.selectPlaceholder"));
-      for (const backup of backups) {
-        const date = backup.replace("tinyLocal-cache-backup-", "").replace(".json", "").replace(/-/g, ":").replace(/T/, " ");
-        dropdown.addOption(backup, date);
-      }
+      addBackupOptions(this.plugin, dropdown, backups);
+      const generation = this._renderGeneration;
+      const container = this.containerEl;
+      const isCurrent = () => !this.plugin.isUnloading && this.isRenderCurrent(generation, container);
+      let reviewing = false;
       dropdown.onChange(async (value) => {
-        if (!value) {
-          return;
-        }
+        if (!value || reviewing || !isCurrent()) return;
+        reviewing = true;
+        dropdown.setValue("").setDisabled(true);
         try {
-          const success = await this.plugin.cache.restoreFromBackup(value);
+          const preview = await this.plugin.cache.previewRestore(value);
+          if (!isCurrent() || !await confirmCacheRestore(this.plugin, preview) || !isCurrent()) return;
+          const success = await this.plugin.cache.restoreFromBackup(value, preview);
           if (!success) {
             throw new Error("Cache restore returned false");
           }
+          if (this.plugin.isUnloading) return;
           await this.plugin.rebuildImageIndex("cache-restore");
           await this.plugin.statusBarController.update();
-          await this.updateStats();
+          if (isCurrent()) await this.updateStats();
+          if (this.plugin.isUnloading) return;
           new obsidian.Notice(`${getPluginName(this.plugin)}: ${t(this.plugin.app, "notice.cacheUpdated")}`);
         } catch (error) {
           this.showSettingsOperationError(error, "Cache restore action failed:");
+        } finally {
+          reviewing = false;
+          if (isCurrent()) dropdown.setDisabled(false);
         }
       });
     });
@@ -1412,193 +1412,9 @@ export class SettingsTab extends obsidian.PluginSettingTab {
     }
   }
   private renderSavingsSnapshot(containerEl: HTMLElement, savings: SavingsSnapshot) {
-    if (!this.plugin.savingsCalculator.validateSavingsData(savings)) {
-      return;
-    }
-    const indicatorContainer = containerEl.createDiv({ cls: "tiny-local-savings-indicator" });
-    const textInfo = indicatorContainer.createDiv({ cls: "tiny-local-savings-text" });
-    const { originalFormatted, currentFormatted, savedFormatted, estimatedIndicator } = this.plugin.savingsCalculator.formatTooltipData(savings);
-    textInfo.createEl("strong", { text: `${t(this.plugin.app, "savings.original")}:` });
-    textInfo.createSpan({ text: ` ${originalFormatted}${estimatedIndicator} \u2192 ` });
-    textInfo.createEl("strong", { text: `${t(this.plugin.app, "savings.current")}:` });
-    textInfo.createSpan({ text: ` ${currentFormatted} \u2192 ` });
-    textInfo.createEl("strong", { text: `${t(this.plugin.app, "savings.saved")}:` });
-    textInfo.createSpan({ text: ` ${savedFormatted} (${savings.savedPercentage}%)${estimatedIndicator}` });
-    const barContainer = indicatorContainer.createDiv({ cls: "tiny-local-savings-bar" });
-    barContainer.setAttribute("aria-hidden", "true");
-    const { savedWidth, currentWidth } = this.getSavingsBarWidths(savings);
-    if (savedWidth > 0) {
-      const savedBlock = barContainer.createDiv({ cls: "tiny-local-savings-saved" });
-      savedBlock.setCssProps({ "--local-image-compress-savings-width": `${savedWidth}%` });
-    }
-    const currentBlock = barContainer.createDiv({ cls: "tiny-local-savings-current" });
-    currentBlock.setCssProps({ "--local-image-compress-savings-width": `${currentWidth}%` });
-    if (savedWidth === 0 && currentWidth === 0) {
-      barContainer.createDiv({ cls: "tiny-local-savings-current tiny-local-savings-fallback" });
-    }
-    this.createSavingsTooltip(indicatorContainer, savings);
+    this.savingsView.renderSavingsSnapshot(containerEl, savings);
   }
-  
   createSavingsTooltip(container: HTMLElement, savings: SavingsSnapshot) {
-    try {
-      const { originalFormatted, currentFormatted, savedFormatted, estimatedIndicator, estimatedText } = this.plugin.savingsCalculator.formatTooltipData(savings);
-      const accessibleSummary = [
-        `${t(this.plugin.app, "tooltip.savings.original")} ${originalFormatted}${estimatedIndicator}`,
-        `${t(this.plugin.app, "tooltip.savings.current")} ${currentFormatted}`,
-        `${t(this.plugin.app, "tooltip.savings.saved")} ${savedFormatted} (${savings.savedPercentage}%)${estimatedIndicator}`,
-        `${t(this.plugin.app, "tooltip.savings.filesProcessed")} ${savings.processedFiles} / ${savings.totalFiles}${estimatedText}`
-      ].join(". ");
-      
-      // Create custom tooltip
-      let tooltip: HTMLElement | null = null;
-      let isTooltipActive = false;
-      let showTimer: TimerHandle | null = null;
-      let hideTimer: TimerHandle | null = null;
-      let positionFrame: OwnedAnimationFrame | null = null;
-      const ownerWindow = container.win || this.getActiveWindow();
-      const activeDocument = container.doc || ownerWindow.document || this.getActiveDocument();
-      const tooltipRoot = activeDocument?.body;
-      if (!tooltipRoot) {
-        return;
-      }
-      this._savingsTooltipDocuments?.add?.(activeDocument);
-      const clearTooltipTimeout = ownerWindow.clearTimeout.bind(ownerWindow);
-      const setTooltipTimeout = ownerWindow.setTimeout.bind(ownerWindow);
-      const clearTooltipTimer = (timer: TimerHandle | null) => {
-        if (timer) {
-          clearTooltipTimeout(timer as number);
-        }
-      };
-      const clearShowTimer = () => {
-        clearTooltipTimer(showTimer);
-        showTimer = null;
-      };
-      const clearHideTimer = () => {
-        clearTooltipTimer(hideTimer);
-        hideTimer = null;
-      };
-      const addTooltipItem = (parent: HTMLElement, label: string, value: string) => {
-        const item = parent.createDiv({ cls: "tooltip-item" });
-        item.createSpan({ text: label, cls: "tooltip-label" });
-        item.createSpan({ text: value, cls: "tooltip-value" });
-      };
-      const showTooltip = () => {
-        if (tooltip || !isTooltipActive) return;
-        
-        tooltip = tooltipRoot.createDiv();
-        tooltip.classList.add("tiny-local-savings-tooltip-wrapper");
-        const tooltipContent = tooltip.createDiv({ cls: "tiny-local-savings-tooltip" });
-        tooltipContent.classList.add("tiny-local-savings-tooltip-placement-above");
-        tooltipContent.id = "tiny-local-savings-tooltip";
-        tooltipContent.setAttribute("role", "tooltip");
-        container.setAttribute("aria-describedby", tooltipContent.id);
-        tooltipContent.createDiv({ text: t(this.plugin.app, "tooltip.savings.header"), cls: "tooltip-header" });
-        addTooltipItem(tooltipContent, t(this.plugin.app, "tooltip.savings.original"), `${originalFormatted}${estimatedIndicator}`);
-        addTooltipItem(tooltipContent, t(this.plugin.app, "tooltip.savings.current"), currentFormatted);
-        addTooltipItem(tooltipContent, t(this.plugin.app, "tooltip.savings.saved"), `${savedFormatted} (${savings.savedPercentage}%)${estimatedIndicator}`);
-        addTooltipItem(tooltipContent, t(this.plugin.app, "tooltip.savings.filesProcessed"), `${savings.processedFiles} / ${savings.totalFiles}${estimatedText}`);
-        tooltipRoot.appendChild(tooltip);
-        
-        // Position tooltip after a frame to ensure proper sizes
-        positionFrame = this.requestWindowAnimationFrame(() => {
-          positionFrame = null;
-          if (!tooltip || !tooltipRoot.contains(tooltip)) return;
-          
-          const rect = container.getBoundingClientRect();
-          const tooltipRect = tooltip.getBoundingClientRect();
-          
-          let left = rect.left + (rect.width / 2) - (tooltipRect.width / 2);
-          let top = rect.top - tooltipRect.height - 10;
-          let placement: "above" | "below" = "above";
-          
-          // Ensure on-screen positioning
-          const margin = 10;
-          const maxLeft = ownerWindow.innerWidth - tooltipRect.width - margin;
-          const maxTop = ownerWindow.innerHeight - tooltipRect.height - margin;
-          
-          left = Math.max(margin, Math.min(left, maxLeft));
-          
-          if (top < margin) {
-            top = rect.bottom + margin;
-            placement = "below";
-          }
-          top = Math.max(margin, Math.min(top, maxTop));
-          const arrowPadding = 12;
-          const targetCenterX = rect.left + (rect.width / 2);
-          const maxArrowX = Math.max(arrowPadding, tooltipRect.width - arrowPadding);
-          const arrowX = Math.max(arrowPadding, Math.min(targetCenterX - left, maxArrowX));
-          tooltipContent.classList.remove("tiny-local-savings-tooltip-placement-above", "tiny-local-savings-tooltip-placement-below");
-          tooltipContent.classList.add(`tiny-local-savings-tooltip-placement-${placement}`);
-          
-          // dynamic position via CSS custom properties (static styles live in CSS)
-          tooltip.setCssProps({
-            "--local-image-compress-savings-tooltip-left": `${left}px`,
-            "--local-image-compress-savings-tooltip-top": `${top}px`,
-            "--local-image-compress-savings-tooltip-arrow-x": `${arrowX}px`
-          });
-        }, ownerWindow);
-      };
-      
-      const hideTooltip = () => {
-        this.cancelOwnedAnimationFrame(positionFrame);
-        positionFrame = null;
-        if (tooltip && tooltipRoot.contains(tooltip)) {
-          tooltipRoot.removeChild(tooltip);
-        }
-        tooltip = null;
-        container.removeAttribute("aria-describedby");
-      };
-      
-      const activateTooltip = (delay: number) => {
-        isTooltipActive = true;
-        clearShowTimer();
-        clearHideTimer();
-        showTimer = setTooltipTimeout(showTooltip, delay);
-      };
-
-      const deactivateTooltip = () => {
-        isTooltipActive = false;
-        clearShowTimer();
-        clearHideTimer();
-        hideTimer = setTooltipTimeout(hideTooltip, 100);
-      };
-
-      container.addClass("tiny-local-savings-tooltip-target");
-      container.setAttribute("role", "group");
-      container.setAttribute("tabindex", "0");
-      container.setAttribute("aria-label", accessibleSummary);
-      const onMouseEnter = () => activateTooltip(200);
-      const onMouseLeave = () => deactivateTooltip();
-      const onFocus = () => activateTooltip(0);
-      const onBlur = () => deactivateTooltip();
-      const onKeyDown = (event: KeyboardEvent) => {
-        if (event.key === "Escape") {
-          event.preventDefault();
-          isTooltipActive = false;
-          clearShowTimer();
-          clearHideTimer();
-          hideTooltip();
-        }
-      };
-      // Render-scoped: dispose() owns this cleanup, so listeners do not accumulate on the plugin root component.
-      container.addEventListener('mouseenter', onMouseEnter);
-      container.addEventListener('mouseleave', onMouseLeave);
-      container.addEventListener('focus', onFocus);
-      container.addEventListener('blur', onBlur);
-      container.addEventListener('keydown', onKeyDown);
-      this._savingsTooltipCleanups.push(() => {
-        container.removeEventListener('mouseenter', onMouseEnter);
-        container.removeEventListener('mouseleave', onMouseLeave);
-        container.removeEventListener('focus', onFocus);
-        container.removeEventListener('blur', onBlur);
-        container.removeEventListener('keydown', onKeyDown);
-        clearShowTimer();
-        clearHideTimer();
-        isTooltipActive = false;
-        hideTooltip();
-      });
-    } catch (error) {
-      console.error(getLogTag(this), "Tooltip creation error:", error);
-    }
+    this.savingsView.createSavingsTooltip(container, savings);
   }
 }

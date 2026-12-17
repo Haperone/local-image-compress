@@ -95,7 +95,7 @@ function isJpegEncodingFailureMessage(message: string) {
 
 class PngQualityFailureError extends Error {
   constructor(cause: unknown) {
-    super(`PNG quality target could not be satisfied: ${formatWorkerError(cause)}`);
+    super(`PNG quality target could not be satisfied: ${formatWorkerError(cause)}`, { cause });
     this.name = "PngQualityFailureError";
   }
 }
@@ -258,7 +258,7 @@ async function initializeCodecs(message: WorkerInitMessage) {
     initialized = true;
   } catch (error) {
     initialized = false;
-    throw new Error(`WASM init failed at stage ${initStage}: ${formatWorkerError(error)}`);
+    throw new Error(`WASM init failed at stage ${initStage}: ${formatWorkerError(error)}`, { cause: error });
   }
 }
 

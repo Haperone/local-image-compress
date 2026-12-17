@@ -1,5 +1,6 @@
 import * as obsidian from "obsidian";
 import type { default as LocalImageCompressPlugin } from "../plugin";
+import { getCacheBackupCreatedAt } from "../cache-file-names";
 import { ConcurrencyLimiter } from "../concurrency-limiter";
 import { getUserLang, t } from "../i18n";
 import { getLogTag, getPluginName } from "../utils";
@@ -31,7 +32,7 @@ export class CacheBackupsView {
             return `${backup}`;
           }
           const sizeKb = (stat.size / 1024).toFixed(1);
-          const date = new Date(stat.mtimeMs).toLocaleString(locale);
+          const date = new Date(getCacheBackupCreatedAt(backup) ?? stat.mtimeMs).toLocaleString(locale);
           return `${backup} ${sizeKb} ${t(this.plugin.app, "units.kb")}, ${date}`;
         } catch {
           return `${backup}`;
@@ -48,12 +49,11 @@ export class CacheBackupsView {
     const pluginName = getPluginName(this.plugin);
     const owner = this.plugin;
     const modal = new class extends obsidian.Modal {
-      listenerCleanups: Array<() => void>;
+      private readonly listeners = new obsidian.Component();
       returnFocusTo: HTMLElement | null;
 
       constructor(app: obsidian.App) {
         super(app);
-        this.listenerCleanups = [];
         this.returnFocusTo = owner.captureModalFocusTarget();
         this.titleEl.setText(`${pluginName}: ${t(this.app, "backups.cache.title")}`);
       }
@@ -97,17 +97,13 @@ export class CacheBackupsView {
             console.error(getLogTag(owner), "Error opening cache backups folder:", error);
           });
         };
-        // modal-scoped: cleaned in onClose() — registerDomEvent unavailable on Modal
-        openButton.addEventListener("click", onOpenButtonClick);
-        this.listenerCleanups.push(() => openButton.removeEventListener("click", onOpenButtonClick));
+        this.listeners.load();
+        this.listeners.registerDomEvent(openButton, "click", onOpenButtonClick);
         owner.scheduleElementFocus(openButton);
       }
       override onClose() {
         const { contentEl } = this;
-        for (const cleanup of this.listenerCleanups) {
-          cleanup();
-        }
-        this.listenerCleanups = [];
+        this.listeners.unload();
         owner.untrackManagedModal(this);
         contentEl.empty();
         owner.restoreModalFocus(this.returnFocusTo);

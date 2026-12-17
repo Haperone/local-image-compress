@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF et AVIF sont volontairement ignorés dans cette versio
 | Qualité JPEG | Qualité de compression JPEG | 1-95 | `85` |
 | Racines autorisées | Chemins relatifs où la compression est autorisée. Vide = coffre entier | liste de chaînes | vide |
 | Dossier de sortie | Dossier où sont enregistrés les fichiers compressés | chaîne | `Compressed` |
+| Économiser les ressources | Compresser une image à la fois et limiter les vérifications simultanées. La qualité reste identique. | booléen | `false` |
 | Compression automatique des nouveaux fichiers | Compresse les nouvelles images lors de leur ajout | booléen | `false` |
 | Compression en arrière-plan | Compresse en arrière-plan pendant l’inactivité | booléen | `true` |
 | Seuil d’arrière-plan | Nombre d’images non compressées requis pour lancer automatiquement la compression | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF et AVIF sont volontairement ignorés dans cette versio
 1. Les fichiers compressés sont enregistrés dans `Compressed` en conservant la structure des chemins d’origine.
 2. Le cache enregistre les fichiers traités et leur taille d’origine pour éviter les compressions répétées et calculer correctement les économies.
 3. « Déplacer les fichiers compressés » remet les fichiers de `Compressed` à leur emplacement d’origine si celui-ci se trouve dans une racine autorisée. Une sauvegarde est créée auparavant.
+
+Avant de lancer un traitement par lot manuel, consultez le gain estimé. Vous pouvez suspendre, reprendre ou annuler la file d’attente. Les paramètres indiquent les motifs des fichiers ignorés lors du dernier lot de la session et les gains par dossier et par format.
+
+Avant un déplacement manuel, vérifiez les fichiers qui seront remplacés et l’espace nécessaire à la sauvegarde. Vous pouvez vérifier l’historique sans le modifier et comparer une sauvegarde à l’historique actuel avant de confirmer la restauration.
 
 Les très petits fichiers sont généralement ignorés (`<5KB` pour PNG et `<10KB` pour JPEG).
 
@@ -130,7 +135,10 @@ Rechargez le plugin. Si l’erreur se reproduit, indiquez votre version d’Obsi
 Dans `Compressed` par défaut. Pour remplacer les originaux, utilisez « Déplacer les fichiers compressés ».
 
 **Comment les économies sont-elles calculées ?**
-Le calcul est exact quand le cache contient les tailles d’origine et de sortie. Pour les PNG/JPEG non compressés, des estimations prudentes à ratios plafonnés sont utilisées ; la taille actuelle des fichiers compressés est lue sur le disque au besoin.
+L’extension compare la taille d’origine à celle de l’image compressée. Si la taille d’origine manque dans un ancien enregistrement, le signe `~` indique une estimation. Les images ignorées ou non traitées ne génèrent aucun gain.
+
+**Comment conserver les réglages et l’historique lors d’une mise à jour ?**
+Conservez `data.json` et `tinyLocal-cache.json` dans le dossier de l’extension. Pour une mise à jour manuelle, remplacez uniquement `main.js`, `manifest.json` et `styles.css`.
 
 ### Licence
 GPL-3.0-or-later. Licences et mentions de tiers : [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

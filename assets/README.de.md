@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF und AVIF werden in dieser Version absichtlich überspr
 | JPEG-Qualität | Qualität der JPEG-Komprimierung | 1-95 | `85` |
 | Erlaubte Stammordner | Relative Pfade, in denen komprimiert werden darf. Leer = gesamter Vault | Liste von Zeichenfolgen | leer |
 | Ausgabeordner | Ordner für komprimierte Dateien | Zeichenfolge | `Compressed` |
+| Ressourcen sparen | Ein Bild nach dem anderen komprimieren und weniger Dateien gleichzeitig prüfen. Die Qualität bleibt gleich. | boolesch | `false` |
 | Neue Dateien automatisch komprimieren | Neue Bilder beim Hinzufügen komprimieren | boolesch | `false` |
 | Hintergrundkomprimierung | Bei Inaktivität im Hintergrund komprimieren | boolesch | `true` |
 | Schwellenwert für Hintergrundkomprimierung | Anzahl unkomprimierter Bilder für den automatischen Start | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF und AVIF werden in dieser Version absichtlich überspr
 1. Komprimierte Dateien werden unter Beibehaltung der ursprünglichen Pfadstruktur im Ordner `Compressed` gespeichert.
 2. Der Cache erfasst verarbeitete Dateien und ihre ursprünglichen Größen, um erneute Komprimierung zu vermeiden und die Ersparnis korrekt zu berechnen.
 3. „Komprimierte Dateien verschieben“ verschiebt Dateien aus `Compressed` an ihre ursprünglichen Speicherorte, wenn das Original innerhalb eines erlaubten Stammordners liegt. Vor dem Verschieben wird eine Sicherung erstellt.
+
+Vor einer manuellen Stapelverarbeitung siehst du die geschätzte Ersparnis. Du kannst die Warteschlange pausieren, fortsetzen oder abbrechen. Die Einstellungen zeigen, warum Dateien im letzten Durchlauf dieser Sitzung übersprungen wurden und wie viel Platz du je Ordner und Format gespart hast.
+
+Vor dem manuellen Verschieben siehst du, welche Dateien ersetzt werden und wie groß die Sicherung ist. Du kannst den Verlauf ohne Änderungen prüfen und eine Sicherung vor der Wiederherstellung mit dem aktuellen Stand vergleichen.
 
 Sehr kleine Dateien werden üblicherweise übersprungen (`<5KB` für PNG und `<10KB` für JPEG).
 
@@ -129,7 +134,10 @@ Laden Sie das Plugin neu. Wenn der Fehler erneut auftritt, nennen Sie im Fehlerb
 Standardmäßig unter `Compressed`. Verwenden Sie „Komprimierte Dateien verschieben“, um die Originale zu ersetzen.
 
 **Wie wird die Ersparnis berechnet?**
-Die Ersparnis ist exakt, wenn der Cache Original- und Ausgabegröße enthält. Für unkomprimierte PNG/JPEG-Dateien verwendet das Plugin konservative Schätzungen mit begrenzten Verhältnissen; aktuelle Größen komprimierter Dateien werden bei Bedarf vom Datenträger gelesen.
+Das Plugin vergleicht die ursprüngliche Größe mit der Größe nach der Komprimierung. Fehlt bei älteren Einträgen die ursprüngliche Größe, kennzeichnet `~` den Schätzwert. Übersprungene und unbearbeitete Bilder tragen nichts zur Ersparnis bei.
+
+**Wie behalte ich beim Update meine Einstellungen und meinen Verlauf?**
+Lass `data.json` und `tinyLocal-cache.json` im Plugin-Ordner. Ersetze bei einem manuellen Update nur `main.js`, `manifest.json` und `styles.css`.
 
 ### Lizenz
 GPL-3.0-or-later. Lizenzen und Hinweise von Drittanbietern: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

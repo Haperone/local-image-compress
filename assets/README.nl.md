@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF en AVIF worden in deze release bewust overgeslagen, om
 | JPEG-kwaliteit | JPEG-compressiekwaliteit | 1-95 | `85` |
 | Toegestane hoofdmappen | Relatieve paden waar compressie is toegestaan. Leeg = hele kluis | lijst met tekenreeksen | leeg |
 | Uitvoermap | Map waarin gecomprimeerde bestanden worden opgeslagen | tekenreeks | `Compressed` |
+| Bronnen besparen | Comprimeer één afbeelding tegelijk en beperk gelijktijdige bestandscontroles. De kwaliteit blijft gelijk. | booleaans | `false` |
 | Nieuwe bestanden automatisch comprimeren | Nieuwe afbeeldingen comprimeren zodra ze worden toegevoegd | booleaans | `false` |
 | Achtergrondcompressie | Comprimeren op de achtergrond tijdens inactiviteit | booleaans | `true` |
 | Achtergronddrempel | Aantal ongecomprimeerde afbeeldingen dat automatische compressie start | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF en AVIF worden in deze release bewust overgeslagen, om
 1. Gecomprimeerde bestanden worden in `Compressed` opgeslagen met behoud van de oorspronkelijke padstructuur.
 2. De cache registreert verwerkte bestanden en oorspronkelijke groottes om herhaalde compressie te voorkomen en de besparing juist te berekenen.
 3. 'Gecomprimeerde bestanden verplaatsen' zet bestanden vanuit `Compressed` terug als het origineel binnen een toegestane hoofdmap staat. Vooraf wordt een back-up gemaakt.
+
+Bekijk de geschatte besparing voordat je handmatig een reeks start. Je kunt de wachtrij pauzeren, hervatten of annuleren. In de instellingen zie je waarom bestanden in de laatste reeks van deze sessie zijn overgeslagen en hoeveel ruimte je per map en indeling hebt bespaard.
+
+Controleer vóór een handmatige verplaatsing welke bestanden worden vervangen en hoeveel ruimte de back-up nodig heeft. Je kunt de geschiedenis controleren zonder die te wijzigen en een back-up met de huidige geschiedenis vergelijken voordat je het herstel bevestigt.
 
 Zeer kleine bestanden worden meestal overgeslagen (`<5KB` voor PNG en `<10KB` voor JPEG).
 
@@ -130,7 +135,10 @@ Herlaad de plugin. Vermeld bij herhaling je Obsidian-versie, platform en console
 Standaard in `Compressed`. Gebruik 'Gecomprimeerde bestanden verplaatsen' om de originelen te vervangen.
 
 **Hoe wordt de besparing berekend?**
-De berekening is exact wanneer de cache de oorspronkelijke en uitvoergrootte bevat. Voor ongecomprimeerde PNG/JPEG-bestanden gebruikt de plugin voorzichtige schattingen met begrensde verhoudingen; actuele groottes worden zo nodig van schijf gelezen.
+De plug-in vergelijkt de oorspronkelijke grootte met de grootte na compressie. Als de oorspronkelijke grootte in een oudere vermelding ontbreekt, geeft `~` een schatting aan. Overgeslagen en onverwerkte afbeeldingen leveren geen besparing op.
+
+**Hoe behoud ik mijn instellingen en geschiedenis bij een update?**
+Laat `data.json` en `tinyLocal-cache.json` in de map van de plug-in staan. Vervang bij een handmatige update alleen `main.js`, `manifest.json` en `styles.css`.
 
 ### Licentie
 GPL-3.0-or-later. Licenties en kennisgevingen van derden: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

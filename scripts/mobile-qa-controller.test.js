@@ -38,12 +38,12 @@ function compileController() {
       class BaseModal {
         constructor() {
           this.opened = false;
+          this.titleEl = { setText: (value) => { this.title = value; } };
           this.contentEl = {
             createEl() {},
             empty() {}
           };
         }
-        setTitle() {}
         open() {
           this.opened = true;
           modalHarness.opened.push(this);
@@ -176,6 +176,7 @@ async function main() {
     await new Promise((resolve) => setImmediate(resolve));
     const confirmationModal = modalHarness.opened.at(-1);
     assert(confirmationModal?.opened, "Mobile QA confirmation modal did not open");
+    assert.equal(confirmationModal.title, "Run mobile runtime qa?");
     assert.equal(modalHarness.opened.length, 1, "Concurrent command opened a second confirmation modal");
     third.controller.dispose();
     third.plugin.isUnloading = true;

@@ -103,7 +103,7 @@ export class MoveModals {
       backupCreated: boolean;
       skippedCount: number;
       skipReasonGroups: Array<{ reason: string; count: number }>;
-      listenerCleanups: Array<() => void>;
+      private readonly listeners = new obsidian.Component();
       returnFocusTo: HTMLElement | null;
 
       constructor(
@@ -120,7 +120,6 @@ export class MoveModals {
         this.backupCreated = backupCreated;
         this.skippedCount = skippedCount;
         this.skipReasonGroups = skipReasonGroups;
-        this.listenerCleanups = [];
         this.returnFocusTo = owner.captureModalFocusTarget();
         this.titleEl.setText(`${pluginName}: ${t(this.app, "move.title")}`);
       }
@@ -177,18 +176,14 @@ export class MoveModals {
         const onCloseClick = () => {
           this.close();
         };
-        // modal-scoped: cleaned in onClose() — registerDomEvent unavailable on Modal
-        closeButton.addEventListener("click", onCloseClick);
-        this.listenerCleanups.push(() => closeButton.removeEventListener("click", onCloseClick));
+        this.listeners.load();
+        this.listeners.registerDomEvent(closeButton, "click", onCloseClick);
         owner.scheduleElementFocus(closeButton);
       }
 
       override onClose() {
         const { contentEl } = this;
-        for (const cleanup of this.listenerCleanups) {
-          cleanup();
-        }
-        this.listenerCleanups = [];
+        this.listeners.unload();
         owner.untrackManagedModal(this);
         contentEl.empty();
         owner.restoreModalFocus(this.returnFocusTo);

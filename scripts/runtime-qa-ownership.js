@@ -158,11 +158,11 @@ function walkTree(rootPath, directories, files) {
   if (!fs.existsSync(rootPath)) {
     return;
   }
-  const rootStat = fs.lstatSync(rootPath);
+  const rootStat = fs.lstatSync(rootPath, { bigint: true });
   if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
     throw new Error(`Runtime QA root is not a real directory: ${rootPath}`);
   }
-  directories.add(path.resolve(rootPath));
+  directories.set(path.resolve(rootPath), rootStat);
   for (const entry of fs.readdirSync(rootPath, { withFileTypes: true })) {
     const entryPath = path.join(rootPath, entry.name);
     if (entry.isSymbolicLink()) {
@@ -174,6 +174,31 @@ function walkTree(rootPath, directories, files) {
       files.add(path.resolve(entryPath));
     } else {
       throw new Error(`Runtime QA cleanup found an unsupported entry: ${entryPath}`);
+    }
+  }
+}
+
+function sameDirectory(directoryPath, expected) {
+  const current = fs.lstatSync(directoryPath, { bigint: true, throwIfNoEntry: false });
+  if (!current) return false;
+  if (!expected || !current.isDirectory() || current.isSymbolicLink()
+    || current.dev !== expected.dev || current.ino !== expected.ino) {
+    throw new Error(`Runtime QA directory changed during cleanup: ${directoryPath}`);
+  }
+  return true;
+}
+
+function removeEmptyDirectorySync(directoryPath, expected) {
+  for (let attempt = 0; sameDirectory(directoryPath, expected); attempt++) {
+    try {
+      fs.rmdirSync(directoryPath);
+      return;
+    } catch (error) {
+      // Windows can briefly report ENOTEMPTY after the final unlink. Never repeat the tree walk.
+      if (error.code === "ENOENT") return;
+      if (error.code !== "ENOTEMPTY" || attempt >= 2) throw error;
+      if (!sameDirectory(directoryPath, expected)) return;
+      if (fs.readdirSync(directoryPath).length !== 0) throw error;
     }
   }
 }
@@ -215,7 +240,7 @@ function getMovedOutputPath(paths, sessionId, sourcePath) {
   return path.join(paths.visibleRoot, "Compressed", `${QA_ROOT_PREFIX}${sessionId}`, relativeSource);
 }
 
-function cleanupRuntimeQaOwnershipLedger({ vaultRoot, pluginInstallDir, sessionId }) {
+function cleanupRuntimeQaOwnershipLedger({ vaultRoot, pluginInstallDir, sessionId, filesOnly = false }) {
   const paths = getRuntimeQaOwnershipPaths(vaultRoot, pluginInstallDir, sessionId);
   const ownershipEnvelope = readOwnershipEnvelope(paths, sessionId);
   if (!ownershipEnvelope) {
@@ -244,13 +269,13 @@ function cleanupRuntimeQaOwnershipLedger({ vaultRoot, pluginInstallDir, sessionI
     throw new Error("Runtime QA ownership ledger does not own its exact state root");
   }
 
-  const actualDirectories = new Set();
+  const actualDirectories = new Map();
   const actualFiles = new Set();
   const filesToRemove = new Map();
   const seenOwnedLogicalPaths = new Set();
   walkTree(paths.visibleRoot, actualDirectories, actualFiles);
   walkTree(paths.stateRoot, actualDirectories, actualFiles);
-  for (const directoryPath of actualDirectories) {
+  for (const directoryPath of actualDirectories.keys()) {
     if (!ownedDirectories.has(directoryPath)) {
       throw new Error(`Runtime QA cleanup retained an unknown directory: ${directoryPath}`);
     }
@@ -295,13 +320,20 @@ function cleanupRuntimeQaOwnershipLedger({ vaultRoot, pluginInstallDir, sessionI
   for (const [filePath, identity] of filesToRemove) {
     removeFileIfUnchangedSync(filePath, identity.expectedSha256, sessionId, identity.expectedFileSystemIdentity || null);
   }
-  for (const [controlPath, expectedSha256] of controlFiles) {
-    removeFileIfUnchangedSync(controlPath, expectedSha256, sessionId);
+  if (filesOnly) {
+    // Keep the directory watchers and the ownership ledger until Vault has seen the file removals.
+    return true;
   }
-  for (const directoryPath of [...ownedDirectories].sort((left, right) => right.length - left.length)) {
-    if (fs.existsSync(directoryPath)) {
-      fs.rmdirSync(directoryPath);
+  // walkTree records parents first. Keep the ledger until every visible fixture is gone.
+  for (const [directoryPath, identity] of [...actualDirectories].reverse()) {
+    if (directoryPath !== paths.stateRoot) removeEmptyDirectorySync(directoryPath, identity);
+  }
+  const stateIdentity = actualDirectories.get(paths.stateRoot);
+  if (sameDirectory(paths.stateRoot, stateIdentity)) {
+    for (const [controlPath, expectedSha256] of controlFiles) {
+      removeFileIfUnchangedSync(controlPath, expectedSha256, sessionId);
     }
+    removeEmptyDirectorySync(paths.stateRoot, stateIdentity);
   }
   return true;
 }
@@ -333,6 +365,18 @@ function cleanupRuntimeQaOwnershipLedgers({ vaultRoot, pluginInstallDir, onWarni
     }
   }
   return cleaned;
+}
+
+async function createIsolatedRuntimeCache(original, cacheFile, backupsDir) {
+  if (!await original.flushPendingCacheSave()) {
+    throw new Error("Runtime QA cannot isolate a pending product cache write");
+  }
+  await original.lastAccessSavePromise;
+  const cache = new original.constructor(original.app, backupsDir, original.ports);
+  cache.cacheFile = cacheFile;
+  cache.compressionSettingsProvider = original.compressionSettingsProvider;
+  cache.isUnloadingProvider = original.isUnloadingProvider;
+  return cache;
 }
 
 class RuntimeQaOwnershipLedger {
@@ -528,11 +572,12 @@ class RuntimeQaOwnershipLedger {
     this.commitFileEntriesSync(identities);
   }
 
-  cleanup() {
+  cleanup({ filesOnly = false } = {}) {
     return cleanupRuntimeQaOwnershipLedger({
       vaultRoot: this.paths.vaultRoot,
       pluginInstallDir: this.paths.pluginInstallDir,
-      sessionId: this.sessionId
+      sessionId: this.sessionId,
+      filesOnly
     });
   }
 }
@@ -542,6 +587,7 @@ module.exports = {
   QA_ROOT_PREFIX,
   RUNTIME_QA_OWNERSHIP_SCHEMA,
   RuntimeQaOwnershipLedger,
+  createIsolatedRuntimeCache,
   cleanupRuntimeQaOwnershipLedger,
   cleanupRuntimeQaOwnershipLedgers,
   getRuntimeQaOwnershipPaths

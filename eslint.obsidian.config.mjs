@@ -1,4 +1,4 @@
-// Blocking mirror of the current Obsidian community-plugin submission scanner.
+// Blocking Obsidian checks shared by the pinned and candidate scanner versions.
 import fs from "node:fs";
 import path from "node:path";
 import json from "@eslint/json";
@@ -35,6 +35,8 @@ export default [
   ...obsidianmd.configs.recommendedWithLocalesEn,
   {
     files: sourceFiles,
+    // The recommended core rules differ between ESLint 9 and 10.
+    rules: { "preserve-caught-error": "error" },
     languageOptions: {
       parser: tsParser,
       globals: {

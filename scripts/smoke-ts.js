@@ -1,6 +1,7 @@
 "use strict";
 
 const fs = require("fs");
+const { createTestDirectory, removeTestDirectory } = require("./test-directory");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
@@ -8,6 +9,16 @@ const Module = require("module");
 const assert = require("node:assert/strict");
 const { resolveRepositoryLayout } = require("./repository-layout");
 const { runEsbuildCli } = require("./run-esbuild-cli");
+const { Component, createMockDocument, createMockElement } = require("./smoke/mock-dom");
+const {
+  VALID_JPEG_OUTPUT, createValidJpegOutput, createValidEncodedOutput, createPngWithoutIdat,
+  createTruncatedPngChunk, createZeroWidthPng, createJpegWithoutSos
+} = require("./smoke/image-fixtures");
+const { runMobileProfile } = require("./smoke/mobile-profile");
+const { runBatchChecks } = require("./smoke/batch-compression");
+const { runReviewChecks } = require("./smoke/review-dialogs");
+const { runStatusBarChecks } = require("./smoke/status-bar");
+const { runMoveBackupChecks } = require("./smoke/move-backups");
 const { runSourceContractChecks } = require("./smoke/source-contracts");
 
 const { isDevLayout, repositoryRoot, sourceRoot: root } = resolveRepositoryLayout();
@@ -16,20 +27,6 @@ const sourceTsRoot = path.join(root, "src-ts");
 
 const MOCK_MD5 = "0123456789abcdef0123456789abcdef";
 const MOCK_MD5_ALT = "fedcba9876543210fedcba9876543210";
-const VALID_JPEG_EOI = Uint8Array.from([0xff, 0xd9]);
-const VALID_JPEG_OUTPUT = Uint8Array.from(Buffer.from(
-  "/9j/4AAQSkZJRgABAQAAAQABAAD/2wCEAAMDAwMDAwQEBAQFBQUFBQcHBgYHBwsICQgJCAsRCwwLCwwLEQ8SDw4PEg8bFRMTFRsfGhkaHyYiIiYwLTA+PlQBAwMDAwMDBAQEBAUFBQUFBwcGBgcHCwgJCAkICxELDAsLDAsRDxIPDg8SDxsVExMVGx8aGRofJiIiJjAtMD4+VP/CABEIAAEAAQMBEQACEQEDEQH/xAAmAAEAAAAAAAAAAAAAAAAAAAAJAQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIQAxAAAAAqj//EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAT8Af//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQIBAT8Af//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQMBAT8Af//Z",
-  "base64"
-));
-const VALID_PNG_OUTPUT = Uint8Array.from(Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
-  "base64"
-));
-
-function cloneArrayBuffer(view) {
-  return view.buffer.slice(view.byteOffset, view.byteOffset + view.byteLength);
-}
-
 function neverSettlingPromise() {
   return new Promise(() => {});
 }
@@ -77,130 +74,6 @@ async function withTestTimeout(name, promise, timeoutMs = 5000) {
   }
 }
 
-function createValidJpegBytes(byteLength = null) {
-  const targetLength = byteLength || VALID_JPEG_OUTPUT.byteLength;
-  assert(targetLength >= VALID_JPEG_OUTPUT.byteLength, "JPEG fixture cannot be truncated and remain valid");
-  const bytes = new Uint8Array(targetLength);
-  bytes.set(VALID_JPEG_OUTPUT.subarray(0, VALID_JPEG_OUTPUT.byteLength - VALID_JPEG_EOI.byteLength), 0);
-  bytes.set(VALID_JPEG_EOI, bytes.byteLength - VALID_JPEG_EOI.byteLength);
-  return bytes;
-}
-
-function createValidJpegOutput(byteLength = VALID_JPEG_OUTPUT.byteLength) {
-  return cloneArrayBuffer(createValidJpegBytes(byteLength));
-}
-
-function createValidEncodedOutput(format = "jpeg", byteLength = null) {
-  if (format === "png") {
-    return cloneArrayBuffer(VALID_PNG_OUTPUT);
-  }
-  return createValidJpegOutput(byteLength || VALID_JPEG_OUTPUT.byteLength);
-}
-
-function pngCrc32(bytes) {
-  let crc = 0xffffffff;
-  for (const byte of bytes) {
-    crc ^= byte;
-    for (let bit = 0; bit < 8; bit += 1) {
-      crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
-    }
-  }
-  return (crc ^ 0xffffffff) >>> 0;
-}
-
-function createPngChunk(type, data) {
-  const typeBytes = Buffer.from(type, "ascii");
-  const dataBytes = Buffer.from(data);
-  const chunk = Buffer.alloc(12 + dataBytes.length);
-  chunk.writeUInt32BE(dataBytes.length, 0);
-  typeBytes.copy(chunk, 4);
-  dataBytes.copy(chunk, 8);
-  chunk.writeUInt32BE(pngCrc32(chunk.subarray(4, 8 + dataBytes.length)), 8 + dataBytes.length);
-  return chunk;
-}
-
-function createPngWithoutIdat() {
-  const signatureAndIhdr = VALID_PNG_OUTPUT.subarray(0, 33);
-  const iend = VALID_PNG_OUTPUT.subarray(VALID_PNG_OUTPUT.byteLength - 12);
-  const textChunk = createPngChunk("tEXt", Buffer.from("Comment\0missing-idat", "ascii"));
-  const bytes = new Uint8Array(signatureAndIhdr.byteLength + textChunk.byteLength + iend.byteLength);
-  bytes.set(signatureAndIhdr, 0);
-  bytes.set(textChunk, signatureAndIhdr.byteLength);
-  bytes.set(iend, signatureAndIhdr.byteLength + textChunk.byteLength);
-  return cloneArrayBuffer(bytes);
-}
-
-function createTruncatedPngChunk() {
-  const bytes = new Uint8Array(61);
-  bytes.set(VALID_PNG_OUTPUT.subarray(0, 33), 0);
-  const view = new DataView(bytes.buffer);
-  view.setUint32(33, 32);
-  bytes.set(Buffer.from("IDAT", "ascii"), 37);
-  return cloneArrayBuffer(bytes);
-}
-
-function createZeroWidthPng() {
-  const bytes = new Uint8Array(VALID_PNG_OUTPUT);
-  bytes[16] = 0;
-  bytes[17] = 0;
-  bytes[18] = 0;
-  bytes[19] = 0;
-  return bytes;
-}
-
-function findJpegMarkerOffset(bytes, marker) {
-  for (let offset = 0; offset < bytes.byteLength - 1; offset += 1) {
-    if (bytes[offset] === 0xff && bytes[offset + 1] === marker) {
-      return offset;
-    }
-  }
-  return -1;
-}
-
-function concatUint8Arrays(parts) {
-  const length = parts.reduce((total, part) => total + part.byteLength, 0);
-  const bytes = new Uint8Array(length);
-  let offset = 0;
-  for (const part of parts) {
-    bytes.set(part, offset);
-    offset += part.byteLength;
-  }
-  return bytes;
-}
-
-function createJpegWithoutSos() {
-  const sosOffset = findJpegMarkerOffset(VALID_JPEG_OUTPUT, 0xda);
-  assert(sosOffset > 0, "JPEG fixture must include an SOS marker");
-  return cloneArrayBuffer(concatUint8Arrays([
-    VALID_JPEG_OUTPUT.subarray(0, sosOffset),
-    VALID_JPEG_EOI
-  ]));
-}
-
-function readUint32BE(bytes, offset) {
-  return ((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]) >>> 0;
-}
-
-function assertValidPngFixture(bytes) {
-  assert(bytes.byteLength >= 57, "PNG fixture must be large enough for IHDR, IDAT, and IEND");
-  assert(Buffer.from(bytes.subarray(0, 8)).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])), "PNG fixture has an invalid signature");
-  assert(Buffer.from(bytes.subarray(12, 16)).toString("ascii") === "IHDR", "PNG fixture must start with IHDR");
-  assert(readUint32BE(bytes, 16) > 0 && readUint32BE(bytes, 20) > 0, "PNG fixture must have non-zero dimensions");
-  assert(Buffer.from(bytes).includes(Buffer.from("IDAT")), "PNG fixture must include IDAT");
-  assert(Buffer.from(bytes.subarray(bytes.byteLength - 8, bytes.byteLength - 4)).toString("ascii") === "IEND", "PNG fixture must end with IEND");
-}
-
-function assertValidJpegFixture(bytes) {
-  assert(bytes.byteLength > 100, "JPEG fixture must be more than an SOI/EOI envelope");
-  assert(bytes[0] === 0xff && bytes[1] === 0xd8, "JPEG fixture must start with SOI");
-  assert(bytes[bytes.byteLength - 2] === 0xff && bytes[bytes.byteLength - 1] === 0xd9, "JPEG fixture must end with EOI");
-  assert(findJpegMarkerOffset(bytes, 0xc0) > 0 || findJpegMarkerOffset(bytes, 0xc2) > 0, "JPEG fixture must include an SOF marker");
-  assert(findJpegMarkerOffset(bytes, 0xda) > 0, "JPEG fixture must include an SOS marker");
-}
-
-assertValidPngFixture(VALID_PNG_OUTPUT);
-assertValidJpegFixture(VALID_JPEG_OUTPUT);
-
 if (!fs.existsSync(artifact)) {
   throw new Error(`Missing TypeScript artifact: ${path.relative(root, artifact)}`);
 }
@@ -232,23 +105,6 @@ Module._load = function patchedLoad(request, parent, isMain) {
     if (cachedObsidianMock) {
       return cachedObsidianMock;
     }
-    class Component {
-      constructor() {
-        this.registeredCallbacks = [];
-      }
-      register(callback) {
-        this.registeredCallbacks.push(callback);
-      }
-      registerDomEvent(element, type, callback) {
-        element.addEventListener(type, callback);
-        this.register(() => element.removeEventListener(type, callback));
-      }
-      unload() {
-        for (const callback of this.registeredCallbacks.splice(0).reverse()) {
-          callback();
-        }
-      }
-    }
     class Plugin {
       constructor() {
         this.manifest = {
@@ -275,6 +131,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
       }
       addChild(component) {
         this.children.push(component);
+        component.load?.();
         return component;
       }
       removeChild(component) {
@@ -373,6 +230,7 @@ Module._load = function patchedLoad(request, parent, isMain) {
         addDropdown() { this.dropdownCalls = (this.dropdownCalls || 0) + 1; return this; }
       },
       Notice: class {},
+      normalizePath: (value) => value.replace(/\\/g, "/").normalize("NFC"),
       TFile: class {},
       TFolder: class {},
       FuzzySuggestModal: class {},
@@ -499,181 +357,6 @@ function compileTsModuleFileForIsolatedTest(relativeSourcePath) {
   }
 }
 
-function createMockElement() {
-  const classes = new Set();
-  const listeners = {};
-  const children = [];
-  const styleState = {};
-  const style = {};
-  Object.defineProperty(style, "width", {
-    get() {
-      return styleState.width;
-    },
-    set(value) {
-      styleState.width = value;
-      if (Array.isArray(global.__progressWidthUpdates)) {
-        global.__progressWidthUpdates.push(value);
-      }
-    }
-  });
-  style.setProperty = (name, value) => {
-    styleState[name] = String(value);
-    style[name] = String(value);
-    if (name === "--local-image-compress-progress-width" && Array.isArray(global.__progressWidthUpdates)) {
-      global.__progressWidthUpdates.push(value);
-    }
-  };
-  style.getPropertyValue = (name) => styleState[name] || "";
-  const element = {
-    attributes: {},
-    style,
-    children,
-    _listeners: listeners,
-    classList: {
-      add(...names) {
-        for (const name of names) classes.add(name);
-        element.className = Array.from(classes).join(" ");
-      },
-      remove(...names) {
-        for (const name of names) classes.delete(name);
-        element.className = Array.from(classes).join(" ");
-      },
-      contains(name) {
-        return classes.has(name);
-      }
-    },
-    className: "",
-    addClass(name) {
-      this.classList.add(name);
-    },
-    removeClass(name) {
-      this.classList.remove(name);
-    },
-    setCssProps(props) {
-      for (const [name, value] of Object.entries(props)) {
-        style.setProperty(name, value);
-      }
-    },
-    empty() {},
-    appendChild(child) {
-      if (child.parentElement?.removeChild) {
-        child.parentElement.removeChild(child);
-      }
-      children.push(child);
-      child.parentElement = element;
-    },
-    removeChild(child) {
-      const index = children.indexOf(child);
-      if (index !== -1) {
-        children.splice(index, 1);
-      }
-      child.parentElement = null;
-    },
-    contains(child) {
-      return child === element || children.includes(child) || children.some((nested) => nested.contains && nested.contains(child));
-    },
-    createEl(tag, opts) {
-      const child = Object.assign(createMockElement(), {
-        tag,
-        opts,
-        textContent: opts && opts.text
-      });
-      if (opts && opts.cls) {
-        child.addClass(opts.cls);
-      }
-      this.appendChild(child);
-      return child;
-    },
-    createDiv(opts) {
-      const child = Object.assign(createMockElement(), { opts });
-      if (opts && opts.cls) {
-        child.addClass(opts.cls);
-      }
-      this.appendChild(child);
-      return child;
-    },
-    createSpan(opts) {
-      return this.createEl("span", opts);
-    },
-    setText(text) {
-      this.text = text;
-    },
-    getText() {
-      return this.text || this.textContent || "";
-    },
-    setAttribute(name, value) {
-      this.attributes[name] = value;
-    },
-    getAttribute(name) {
-      return this.attributes[name] ?? null;
-    },
-    removeAttribute(name) {
-      delete this.attributes[name];
-    },
-    getBoundingClientRect() {
-      return { left: 0, top: 0, width: 0, height: 0 };
-    },
-    addEventListener(name, callback) {
-      listeners[name] = listeners[name] || [];
-      listeners[name].push(callback);
-    },
-    removeEventListener(name, callback) {
-      if (!listeners[name]) return;
-      listeners[name] = listeners[name].filter((listener) => listener !== callback);
-    },
-    dispatchEvent(name, event = {}) {
-      for (const listener of listeners[name] || []) {
-        listener(event);
-      }
-    },
-    querySelectorAll(selector) {
-      if (!String(selector || "").startsWith(".")) {
-        return [];
-      }
-      const className = String(selector).slice(1);
-      const result = [];
-      const visit = (node) => {
-        if (node.classList?.contains?.(className)) {
-          result.push(node);
-        }
-        for (const child of node.children || []) {
-          visit(child);
-        }
-      };
-      visit(element);
-      return result;
-    },
-    querySelector(selector) {
-      return this.querySelectorAll(selector)[0] || null;
-    },
-    toggle() {},
-    focus() {
-      this.focused = true;
-    }
-  };
-  return element;
-}
-
-function createMockDocument() {
-  const doc = {
-    activeElement: null,
-    body: createMockElement(),
-    createElement(tag) {
-      const element = Object.assign(createMockElement(), {
-        tag,
-        id: "",
-        value: "",
-        textContent: ""
-      });
-      element.focus = () => {
-        doc.activeElement = element;
-      };
-      return element;
-    }
-  };
-  return doc;
-}
-
 function createMockFile(filePath, size, mtime = 1) {
   const name = filePath.split("/").pop();
   return {
@@ -715,7 +398,7 @@ function seedPendingMoveArtifact(plugin, sourcePath, outputPath, sourceFile, out
   const outputBytes = fs.readFileSync(outputFile);
   const sourceMd5 = crypto.createHash("md5").update(sourceBytes).digest("hex");
   const cacheKey = plugin.cache.buildCacheKey(sourcePath, sourceMd5, sourceStats.mtimeMs);
-  plugin.cache.cacheData.entries[cacheKey] = {
+  plugin.cache.setMutatedCacheEntry(cacheKey, {
     path: sourcePath,
     md5: sourceMd5,
     mtime: sourceStats.mtimeMs,
@@ -728,7 +411,7 @@ function seedPendingMoveArtifact(plugin, sourcePath, outputPath, sourceFile, out
     outputMtime: outputStats.mtimeMs,
     outputSize: outputStats.size,
     outputSha256: crypto.createHash("sha256").update(outputBytes).digest("hex")
-  };
+  });
   return cacheKey;
 }
 
@@ -1196,6 +879,30 @@ async function setMockFiles(plugin, files) {
   }
 }
 
+// Each fixture owns its files and cache rows. Never rebuild a previous vault's
+// index with an adapter pointing to a different directory.
+async function withSmokeVault(plugin, label, check) {
+  const { adapter } = plugin.app.vault;
+  const previous = { base: adapter.basePath, absolute: adapter.path.absolute };
+  const parent = fs.realpathSync.native(os.tmpdir());
+  const dir = createTestDirectory(path.join(parent, "local-image-compress-" + label + "-"));
+  try {
+    adapter.basePath = adapter.path.absolute = dir;
+    plugin.cache.cacheData.entries = {};
+    await setMockFiles(plugin, []);
+    await check(dir);
+  } finally {
+    try {
+      plugin.cache.cacheData.entries = {};
+      await setMockFiles(plugin, []);
+    } finally {
+      adapter.basePath = previous.base;
+      adapter.path.absolute = previous.absolute;
+      removeTestDirectory(dir);
+    }
+  }
+}
+
 async function setCacheEntries(plugin, entries) {
   const normalized = plugin.cache.normalizeCacheData({
     version: "1.0.0",
@@ -1220,7 +927,7 @@ const cleanupSmokeBackupStorageTemp = () => {
   const tempPath = smokeBackupStorageTemp;
   smokeBackupStorageTemp = null;
   if (tempPath) {
-    fs.rmSync(tempPath, { recursive: true, force: true });
+    removeTestDirectory(tempPath);
   }
 };
 process.once("exit", cleanupSmokeBackupStorageTemp);
@@ -1346,7 +1053,7 @@ try {
     cacheBackups: ".local-image-compress/backups/cache",
     originalFilesBackups: ".local-image-compress/backups/originals"
   }, "Shared backup storage paths are not vault-relative");
-  smokeBackupStorageTemp = fs.mkdtempSync(path.join(root, ".local-image-compress-smoke-backup-storage-"));
+  smokeBackupStorageTemp = createTestDirectory(path.join(root, ".local-image-compress-smoke-backup-storage-"));
   assert(process.listeners("exit").includes(cleanupSmokeBackupStorageTemp), "Smoke backup fixture lacks process-exit cleanup");
   plugin.cache.cacheBackupsDir = `${path.basename(smokeBackupStorageTemp)}/cache`;
   assert(plugin.app.setting.openTabByIdCalls === 0, "Plugin force-opened its settings tab during onload");
@@ -1442,7 +1149,7 @@ try {
   }
   assert(outsideCacheStatCalls === 0, "Outside-vault cache metadata path reached fs.stat");
 
-  const desktopReplacementRecoveryTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-desktop-replacement-recovery-"));
+  const desktopReplacementRecoveryTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-desktop-replacement-recovery-"));
   try {
     plugin.app.vault.adapter.basePath = desktopReplacementRecoveryTemp;
     plugin.app.vault.adapter.path.absolute = desktopReplacementRecoveryTemp;
@@ -1606,10 +1313,10 @@ try {
   } finally {
     plugin.app.vault.adapter.basePath = originalBasePathForPathSmoke;
     plugin.app.vault.adapter.path.absolute = originalAbsolutePathForPathSmoke;
-    fs.rmSync(desktopReplacementRecoveryTemp, { recursive: true, force: true });
+    removeTestDirectory(desktopReplacementRecoveryTemp);
   }
 
-  const legacyMigrationTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-legacy-migration-"));
+  const legacyMigrationTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-legacy-migration-"));
   const originalConsoleDebugForMigration = console.debug;
   try {
     plugin.app.vault.adapter.basePath = legacyMigrationTemp;
@@ -1812,7 +1519,7 @@ try {
     console.debug = originalConsoleDebugForMigration;
     plugin.app.vault.adapter.basePath = originalBasePathForPathSmoke;
     plugin.app.vault.adapter.path.absolute = originalAbsolutePathForPathSmoke;
-    fs.rmSync(legacyMigrationTemp, { recursive: true, force: true });
+    removeTestDirectory(legacyMigrationTemp);
   }
 
   // ponytail: one result object keeps the approved full-audit reproductions deterministic.
@@ -1821,7 +1528,7 @@ try {
     regionalExternalLanguageWins: false,
     externalLanguageReloadedOnSwitch: false
   };
-  const i18nCacheTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-i18n-cache-"));
+  const i18nCacheTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-i18n-cache-"));
   const originalBugReproducerLanguage = mockObsidianLanguage;
   try {
     const vaultA = path.join(i18nCacheTemp, "vault-a");
@@ -1870,7 +1577,7 @@ try {
     mockObsidianLanguage = originalBugReproducerLanguage;
     plugin.app.vault.adapter.basePath = originalBasePathForPathSmoke;
     plugin.app.vault.adapter.path.absolute = originalAbsolutePathForPathSmoke;
-    fs.rmSync(i18nCacheTemp, { recursive: true, force: true });
+    removeTestDirectory(i18nCacheTemp);
   }
 
   const commandIds = plugin.commands.map((command) => command.id).sort();
@@ -1923,7 +1630,8 @@ try {
       "autoMoveCompressedThreshold",
       "inactivityThresholdMinutes",
       "jpegQuality",
-      "outputFolder"
+      "outputFolder",
+      "resourceSaver"
     ].sort();
     assert(JSON.stringify(controlKeys) === JSON.stringify(expectedControlKeys), `Declarative control keys are incomplete: ${controlKeys.join(", ")}`);
     const definitionNames = new Set(flatDefinitions.map((item) => item.name).filter(Boolean));
@@ -2132,6 +1840,10 @@ try {
       assert(declarativeSettingsTab.getControlValue("autoBackgroundThreshold") === 75, "Declarative control getter returned stale data");
       assert(declarativeSaveCalls === 3, "Declarative controls bypassed plugin.saveSettings()");
       assert(declarativeSettingsTab.refreshDomStateCalls === refreshCallsBefore + 1, "Parent declarative toggle did not refresh conditional visibility");
+      assert.equal(declarativeSettingsTab.getControlValue("resourceSaver"), false);
+      await declarativeSettingsTab.setControlValue("resourceSaver", true);
+      assert.equal(declarativeSettingsTab.getControlValue("resourceSaver"), true);
+      assert.equal(declarativeSaveCalls, 4);
       const backgroundThreshold = flatDefinitions.find((item) => item.control?.key === "autoBackgroundThreshold");
       assert(backgroundThreshold.visible() === false, "Declarative background threshold ignored disabled parent toggle");
       plugin.settings.autoBackgroundCompression = true;
@@ -2233,7 +1945,7 @@ try {
   const originalUpdateIndexForLifecycle = plugin.updateImageIndexForFile;
   const originalRenameIndexForLifecycle = plugin.renameImageIndexFile;
   const originalRenameCacheForLifecycle = plugin.cache.renameCacheEntries;
-  const originalCompactDeletedForLifecycle = plugin.cache.compactDeletedPath;
+  const originalCompactForLifecycle = plugin.cache.compactPath;
   const originalScheduleIndexForLifecycle = plugin.scheduleImageIndexRefresh;
   const originalScheduleProcessedForLifecycle = plugin.scheduleImageIndexProcessedRefresh;
   const originalScheduleStatusForLifecycle = plugin.scheduleStatusBarUpdate;
@@ -2278,7 +1990,7 @@ try {
       "rename"
     );
     await runLifecycleBarrier(
-      (barrier) => { plugin.cache.compactDeletedPath = barrier; },
+      (barrier) => { plugin.cache.compactPath = barrier; },
       () => plugin.handleVaultDelete(lifecycleFile),
       "delete"
     );
@@ -2293,7 +2005,7 @@ try {
     plugin.updateImageIndexForFile = originalUpdateIndexForLifecycle;
     plugin.renameImageIndexFile = originalRenameIndexForLifecycle;
     plugin.cache.renameCacheEntries = originalRenameCacheForLifecycle;
-    plugin.cache.compactDeletedPath = originalCompactDeletedForLifecycle;
+    plugin.cache.compactPath = originalCompactForLifecycle;
     plugin.scheduleImageIndexRefresh = originalScheduleIndexForLifecycle;
     plugin.scheduleImageIndexProcessedRefresh = originalScheduleProcessedForLifecycle;
     plugin.scheduleStatusBarUpdate = originalScheduleStatusForLifecycle;
@@ -2460,7 +2172,7 @@ try {
     await plugin.loadSettings();
     assert(plugin.settings.pngQuality.min === 1 && plugin.settings.pngQuality.max === 80, "loadSettings() did not deep-normalize partial PNG quality");
     assert(plugin.settings.jpegQuality === 95, "loadSettings() did not clamp JPEG quality");
-    assert(Array.isArray(plugin.settings.allowedRoots) && plugin.settings.allowedRoots.length === 0, "loadSettings() did not normalize malformed allowedRoots");
+    assert.deepEqual(plugin.settings.allowedRoots, ["Images"], "loadSettings() widened a single allowed folder to the entire vault");
     assert(plugin.settings.outputFolder === "Compressed", "loadSettings() did not reject unsafe outputFolder");
     for (const technicalKey of removedTechnicalSettingKeys) {
       assert(!(technicalKey in plugin.settings), `normalizeSettings kept removed technical key: ${technicalKey}`);
@@ -2504,6 +2216,8 @@ try {
       assert(plugin.compressor.maxInputBytes === 100 * 1024 * 1024, "loadSettings() did not restore internal input size limit after loadData failure");
       assert(plugin.compressor.maxImagePixels === 100 * 1000000, "loadSettings() did not restore internal image pixel limit after loadData failure");
       assert(loadSettingsNotices.some((notice) => String(notice.message).includes("Settings") && notice.duration === 10000), "loadSettings() failure did not notify the user");
+      plugin.loadData = async () => originalSettingsForNormalize;
+      await plugin.loadSettings();
     } finally {
       LoadSettingsObsidianMock.Notice = originalNoticeForLoadSettings;
       console.error = originalConsoleErrorForLoadSettings;
@@ -2628,7 +2342,7 @@ try {
     plugin.setWindowTimeout = originalSetWindowTimeoutForFolderSelector;
   }
 
-  const basePathOnlyTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-getbasepath-"));
+  const basePathOnlyTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-getbasepath-"));
   const originalAdapterBasePath = plugin.app.vault.adapter.basePath;
   const originalAdapterPath = plugin.app.vault.adapter.path;
   const originalAdapterGetBasePath = plugin.app.vault.adapter.getBasePath;
@@ -2672,7 +2386,7 @@ try {
     plugin.app.vault.adapter.basePath = originalAdapterBasePath;
     plugin.app.vault.adapter.path = originalAdapterPath;
     plugin.app.vault.adapter.getBasePath = originalAdapterGetBasePath;
-    fs.rmSync(basePathOnlyTemp, { recursive: true, force: true });
+    removeTestDirectory(basePathOnlyTemp);
     await setMockFiles(plugin, []);
   }
 
@@ -2975,307 +2689,14 @@ try {
     ObsidianMock.Notice = originalNoticeForBackgroundNotice;
   }
 
-  const originalRunLimitedForUnload = plugin.runLimitedCompression;
-  const originalAddToCacheForUnload = plugin.cache.addToCache;
-  const originalIsProcessedForUnload = plugin.cache.isFileAlreadyProcessed;
-  const originalUpdateStatusBarForUnload = plugin.updateStatusBar;
-  let unloadBatchCacheWrites = 0;
-  try {
-    plugin.isUnloading = false;
-    plugin.settings.allowedRoots = [];
-    plugin.cache.isFileAlreadyProcessed = async () => false;
-    plugin.cache.addToCache = async () => {
-      unloadBatchCacheWrites += 1;
-    };
-    plugin.updateStatusBar = async () => {};
-    plugin.runLimitedCompression = async () => {
-      plugin.isUnloading = true;
-      return { success: true, savings: 50 };
-    };
-    await plugin.processBatchCompression([createMockFile("Images/unload-batch.png", 100000, 1)], "Unload smoke");
-    assert(unloadBatchCacheWrites === 0, "Batch compression wrote cache after plugin unload");
-  } finally {
-    plugin.runLimitedCompression = originalRunLimitedForUnload;
-    plugin.cache.addToCache = originalAddToCacheForUnload;
-    plugin.cache.isFileAlreadyProcessed = originalIsProcessedForUnload;
-    plugin.updateStatusBar = originalUpdateStatusBarForUnload;
-    plugin.isUnloading = false;
-  }
-
-  const originalEnsureWasmReadyForBatch = plugin.compressor.ensureWasmReady;
-  const originalRunLimitedForInitFailure = plugin.runLimitedCompression;
-  const originalCompressorCompressForInitFailure = plugin.compressor.compress;
-  const originalHandleSkippedCompressionForInitFailure = plugin.handleSkippedCompression;
-  const originalIsProcessedForInitFailure = plugin.cache.isFileAlreadyProcessed;
-  const originalVaultReadBinaryForInitFailure = plugin.app.vault.readBinary;
-  const originalFilesForInitFailure = plugin.app._files;
-  const originalSaveCacheForInitFailure = plugin.cache.saveCache;
-  const originalAddSkippedEntryForInitFailure = plugin.cache.addSkippedEntry;
-  try {
-    let fatalInitCalls = 0;
-    let compressionCallsBeforeInitFailure = 0;
-    let initFailureCacheChecks = 0;
-    plugin.compressor.compress = async () => ({
-      success: false,
-      error: "simulated wasm init failure",
-      skipReason: "wasm_init_failed"
-    });
-    plugin.cache.isFileAlreadyProcessed = async () => {
-      initFailureCacheChecks += 1;
-      if (initFailureCacheChecks > 1) {
-        await new Promise((resolve) => originalGlobals.setTimeout(resolve, 10));
-      }
-      return false;
-    };
-    plugin.runLimitedCompression = async (task) => {
-      compressionCallsBeforeInitFailure += 1;
-      return await task();
-    };
-    const initFailureResult = await plugin.runCompressionBatch([
-      createMockFile("Images/init-a.png", 100000, 1),
-      createMockFile("Images/init-b.png", 100000, 2),
-      createMockFile("Images/init-c.png", 100000, 3),
-      createMockFile("Images/init-d.png", 100000, 4)
-    ], {
-      onFatalError: async () => {
-        fatalInitCalls += 1;
-      }
-    });
-    assert(fatalInitCalls === 1, "WASM init failure was not reported exactly once for the batch");
-    assert(compressionCallsBeforeInitFailure === 1, `Fatal init failure did not stop later compression attempts: ${compressionCallsBeforeInitFailure}`);
-    assert(initFailureResult.processed === 0, "Batch compression advanced progress after WASM init failure");
-    assert(initFailureResult.skippedErrors === 4, "Batch init failure did not account for all skipped errors");
-
-    let ensureCallsForTooLarge = 0;
-    let compressionCallsForTooLarge = 0;
-    plugin.compressor.compress = originalCompressorCompressForInitFailure;
-    plugin.compressor.ensureWasmReady = async () => {
-      ensureCallsForTooLarge += 1;
-      throw new Error("too-large file should not initialize wasm");
-    };
-    plugin.runLimitedCompression = async (task) => {
-      compressionCallsForTooLarge += 1;
-      return await task();
-    };
-	    plugin.handleSkippedCompression = originalHandleSkippedCompressionForInitFailure;
-	    plugin.cache.saveCache = async () => true;
-	    plugin.cache.addSkippedEntry = async () => true;
-	    const tooLargeFile = Object.assign(new ObsidianMock.TFile(), createMockFile("Images/init-too-large.png", plugin.compressor.maxInputBytes + 1, 3));
-	    await setMockFiles(plugin, [tooLargeFile]);
-	    let tooLargeBookkeepingReads = 0;
-	    plugin.app.vault.readBinary = async () => {
-	      tooLargeBookkeepingReads += 1;
-	      throw new Error("too_large workflow must not read binary content");
-	    };
-	    const tooLargeResult = await plugin.runCompressionBatch([tooLargeFile]);
-	    assert(compressionCallsForTooLarge === 1, "Too-large file did not exercise compressor preflight");
-	    assert(ensureCallsForTooLarge === 0, "Too-large batch item initialized WASM before compressor preflight skipped it");
-	    assert(tooLargeResult.skippedValidation === 1 && tooLargeResult.skippedErrors === 0, "Too-large batch item was not handled as validation skip");
-	    plugin.cache.cacheData.entries = {};
-	    await plugin.compressFile(tooLargeFile);
-	    plugin.cache.cacheData.entries = {};
-	    await plugin.autoCompressNewFile(tooLargeFile);
-	    assert(compressionCallsForTooLarge === 3, `Too-large manual/auto/batch paths did not all reach compressor preflight: ${compressionCallsForTooLarge}`);
-	    assert(tooLargeBookkeepingReads === 0 && ensureCallsForTooLarge === 0, "too_large manual/auto/batch path read bytes or initialized WASM");
-	    plugin.cache.addSkippedEntry = async () => false;
-	    const failedTooLargeCommit = await plugin.runCompressionBatch([tooLargeFile]);
-	    assert(failedTooLargeCommit.skippedValidation === 0 && failedTooLargeCommit.skippedErrors === 1, "Failed too_large cache commit was still counted as a durable validation skip");
-  } finally {
-    plugin.compressor.ensureWasmReady = originalEnsureWasmReadyForBatch;
-    plugin.runLimitedCompression = originalRunLimitedForInitFailure;
-    plugin.compressor.compress = originalCompressorCompressForInitFailure;
-	    plugin.handleSkippedCompression = originalHandleSkippedCompressionForInitFailure;
-	    plugin.cache.isFileAlreadyProcessed = originalIsProcessedForInitFailure;
-	    plugin.app.vault.readBinary = originalVaultReadBinaryForInitFailure;
-	    plugin.app._files = originalFilesForInitFailure;
-	    plugin.cache.saveCache = originalSaveCacheForInitFailure;
-	    plugin.cache.addSkippedEntry = originalAddSkippedEntryForInitFailure;
-  }
-
-  const originalRunLimitedForProgress = plugin.runLimitedCompression;
-  const originalCompressorCompressForProgress = plugin.compressor.compress;
-  const originalIsProcessedForProgress = plugin.cache.isFileAlreadyProcessed;
-  const originalAddCompressionArtifactForProgress = plugin.cache.addCompressionArtifact;
-  const originalUpdateImageIndexForProgress = plugin.updateImageIndexForFile;
-  const originalStatusBarUpdateForProgress = plugin.statusBarController.update;
-  const originalMaybeAutoMoveForProgress = plugin.maybeAutoMoveCompressed;
-  const originalCacheCreateBackupForProgress = plugin.cache.createBackup;
-  const originalUpdateSavingsForProgress = plugin.updateSavingsIndicatorInSettings;
-  try {
-    plugin.cache.isFileAlreadyProcessed = async () => false;
-    plugin.cache.addCompressionArtifact = async () => true;
-    plugin.updateImageIndexForFile = async () => {};
-    plugin.statusBarController.update = async () => {};
-    plugin.maybeAutoMoveCompressed = async () => {};
-    plugin.runLimitedCompression = async (task) => task();
-    plugin.compressor.compress = async (file, _settings, operation) => {
-      const delay = file.name.includes("slow") ? 40 : 0;
-      await new Promise((resolve) => originalGlobals.setTimeout(resolve, delay));
-      return createCompressionSuccess(file, operation);
-    };
-    const progressUpdates = [];
-    await plugin.runCompressionBatch([
-      createMockFile("Images/slow-progress.jpg", 100000, 1),
-      createMockFile("Images/fast-progress-a.jpg", 100000, 2),
-      createMockFile("Images/fast-progress-b.jpg", 100000, 3)
-    ], {
-      onCompressed: async (_file, processed) => {
-        progressUpdates.push(processed);
-      },
-      onCacheUpdated: async (_file, processed) => {
-        progressUpdates.push(processed);
-      }
-    });
-    assert(
-      JSON.stringify(progressUpdates) === JSON.stringify([1, 1, 2, 2, 3, 3]),
-      `Parallel batch progress was not completion-based and monotonic: ${progressUpdates.join(",")}`
-    );
-
-    let failedSuccessCallbacks = 0;
-    let unexpectedErrorCallbacks = 0;
-    plugin.compressor.compress = async (file, _settings, operation) => createCompressionSuccess(file, operation);
-    plugin.updateImageIndexForFile = async () => {
-      throw new Error("post-commit index failure");
-    };
-    plugin.cache.createBackup = async () => {
-      throw new Error("post-commit backup failure");
-    };
-    plugin.updateSavingsIndicatorInSettings = async () => {
-      throw new Error("post-commit savings failure");
-    };
-    const reportingFailureResult = await plugin.runCompressionBatch([
-      createMockFile("Images/reporting-failure.jpg", 100000, 4)
-    ], {
-      onCompressed: async () => {
-        failedSuccessCallbacks += 1;
-        throw new Error("post-commit success callback failure");
-      },
-      onCacheUpdated: async () => {
-        failedSuccessCallbacks += 1;
-        throw new Error("post-commit cache callback failure");
-      },
-      onError: async () => {
-        unexpectedErrorCallbacks += 1;
-        throw new Error("unexpected error callback failure");
-      }
-    });
-    assert(
-      reportingFailureResult.compressed === 1
-        && reportingFailureResult.processed === 1
-        && reportingFailureResult.skippedErrors === 0,
-      `Post-commit reporting failure changed terminal batch counters: ${JSON.stringify(reportingFailureResult)}`
-    );
-    assert(failedSuccessCallbacks === 2 && unexpectedErrorCallbacks === 0, "Post-commit reporting callbacks did not remain isolated");
-    plugin.updateImageIndexForFile = async () => {};
-    plugin.cache.createBackup = originalCacheCreateBackupForProgress;
-    plugin.updateSavingsIndicatorInSettings = originalUpdateSavingsForProgress;
-
-    global.__progressWidthUpdates = [];
-    await plugin.processBatchCompression([
-      createMockFile("Images/slow-modal-progress.jpg", 100000, 1),
-      createMockFile("Images/fast-modal-progress-a.jpg", 100000, 2),
-      createMockFile("Images/fast-modal-progress-b.jpg", 100000, 3)
-    ], "Modal progress smoke");
-    const modalWidthPercentages = global.__progressWidthUpdates
-      .map((value) => Number.parseFloat(String(value)))
-      .filter((value) => Number.isFinite(value));
-    for (let index = 1; index < modalWidthPercentages.length; index++) {
-      assert(
-        modalWidthPercentages[index] >= modalWidthPercentages[index - 1],
-        `Modal progress width moved backward under parallel compression: ${modalWidthPercentages.join(",")}`
-      );
-    }
-    assert(
-      modalWidthPercentages.length > 0 && modalWidthPercentages[modalWidthPercentages.length - 1] === 100,
-      `Modal progress did not complete at 100%: ${modalWidthPercentages.join(",")}`
-    );
-
-    let modalAutoMoveAfterStatusFailure = 0;
-    plugin.statusBarController.update = async () => {
-      throw new Error("post-batch status failure");
-    };
-    plugin.maybeAutoMoveCompressed = async () => {
-      modalAutoMoveAfterStatusFailure += 1;
-    };
-    await plugin.processBatchCompression([
-      createMockFile("Images/modal-post-commit-failure.jpg", 100000, 5)
-    ], "Modal post-commit failure smoke");
-    assert(modalAutoMoveAfterStatusFailure === 1, "Post-batch status failure suppressed auto-move");
-    plugin.statusBarController.update = async () => {};
-    plugin.maybeAutoMoveCompressed = async () => {};
-
-    const cancellationController = new AbortController();
-    let cancellationCompressionCalls = 0;
-    let cancellationLimiterTail = Promise.resolve();
-    plugin.runLimitedCompression = async (task) => {
-      const previous = cancellationLimiterTail;
-      let releaseCurrent = null;
-      cancellationLimiterTail = new Promise((resolve) => {
-        releaseCurrent = resolve;
-      });
-      await previous;
-      try {
-        return await task();
-      } finally {
-        releaseCurrent();
-      }
-    };
-    plugin.compressor.compress = async (file, _settings, operation) => {
-      cancellationCompressionCalls += 1;
-      cancellationController.abort();
-      return createCompressionSuccess(file, operation);
-    };
-    const cancellationResult = await plugin.runCompressionBatch([
-      createMockFile("Images/cancel-a.jpg", 100000, 10),
-      createMockFile("Images/cancel-b.jpg", 100000, 11),
-      createMockFile("Images/cancel-c.jpg", 100000, 12),
-      createMockFile("Images/cancel-d.jpg", 100000, 13)
-    ], {
-      signal: cancellationController.signal
-    });
-    assert(cancellationResult.cancelled === true, "Batch cancellation did not mark the result as cancelled");
-    assert(cancellationCompressionCalls === 1, `Batch cancellation allowed ${cancellationCompressionCalls} compression calls`);
-    assert(cancellationResult.compressed === 1, `Batch cancellation did not preserve the completed in-flight item: ${cancellationResult.compressed}`);
-    assert(cancellationResult.processed === 1, `Batch cancellation advanced progress after cancellation: ${cancellationResult.processed}`);
-    assert(cancellationResult.skippedErrors === 0, "Batch cancellation was counted as an error");
-
-    plugin.runLimitedCompression = async (task) => await task();
-    plugin.compressor.compress = async (file, _settings, operation) => createCompressionSuccess(file, operation);
-    plugin.cache.addCompressionArtifact = async () => false;
-    let artifactCommitErrors = 0;
-    let artifactCommitSuccessCallbacks = 0;
-    const artifactCommitFailureResult = await plugin.runCompressionBatch([
-      createMockFile("Images/artifact-commit-failure.jpg", 100000, 14)
-    ], {
-      onCompressed: async () => {
-        artifactCommitSuccessCallbacks += 1;
-      },
-      onError: async (_file, _processed, _total, error) => {
-        if (String(error?.message || error).includes("Compression artifact could not be committed")) {
-          artifactCommitErrors += 1;
-        }
-      }
-    });
-    assert(artifactCommitFailureResult.compressed === 0 && artifactCommitFailureResult.skippedErrors === 1, "Failed artifact commit was counted as compressed");
-    assert(artifactCommitErrors === 1 && artifactCommitSuccessCallbacks === 0, "Failed artifact commit did not surface exactly once or still ran success callbacks");
-  } finally {
-    delete global.__progressWidthUpdates;
-    plugin.runLimitedCompression = originalRunLimitedForProgress;
-    plugin.compressor.compress = originalCompressorCompressForProgress;
-    plugin.cache.isFileAlreadyProcessed = originalIsProcessedForProgress;
-    plugin.cache.addCompressionArtifact = originalAddCompressionArtifactForProgress;
-    plugin.updateImageIndexForFile = originalUpdateImageIndexForProgress;
-    plugin.statusBarController.update = originalStatusBarUpdateForProgress;
-    plugin.maybeAutoMoveCompressed = originalMaybeAutoMoveForProgress;
-    plugin.cache.createBackup = originalCacheCreateBackupForProgress;
-    plugin.updateSavingsIndicatorInSettings = originalUpdateSavingsForProgress;
-  }
+  await runReviewChecks({ plugin, createMockFile, compileTsModuleForTest });
+  await runBatchChecks({ plugin, ObsidianMock, createMockFile, setMockFiles, originalGlobals, createCompressionSuccess, compileTsModuleForTest });
 
   const previousSetTimeout = global.setTimeout;
   const previousClearTimeout = global.clearTimeout;
   global.setTimeout = originalGlobals.setTimeout;
   global.clearTimeout = originalGlobals.clearTimeout;
-  const wasmCompressionTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-wasm-"));
+  const wasmCompressionTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-wasm-"));
   const preWasmVaultReadBinary = plugin.app.vault.readBinary;
   const originalVaultBasePath = plugin.app.vault.adapter.basePath;
   const originalVaultAbsolutePath = plugin.app.vault.adapter.path.absolute;
@@ -3431,6 +2852,7 @@ try {
     const compressionWorkers = [];
     await resetCompressorWorker(plugin, createMockWorkerFactory([{
       compressResponses: [
+        { output: createValidEncodedOutput("jpeg") }, // No space after encoding, then a successful retry.
         { output: createValidEncodedOutput("jpeg") },
         { output: createValidEncodedOutput("png") },
         { error: { kind: "quality_failed", message: "QUALITY_TOO_LOW", skipReason: "pngquant_quality_failed" } },
@@ -3490,8 +2912,21 @@ try {
     const jpegInput = await fixtureCodecs.jpegEncode(createPatternImageData(96, 96, "gradient"), { quality: 95 });
     plugin.settings.jpegQuality = 35;
     const jpegFile = writeVaultBinary(plugin.app, wasmCompressionTemp, "Images/wasm-smoke.jpg", new Uint8Array(jpegInput), 100);
-    const jpegResult = await plugin.compressor.compress(jpegFile, plugin.settings);
     const jpegOutputPath = path.join(wasmCompressionTemp, "Compressed", "Images", "wasm-smoke.jpg");
+    const port = plugin.compressor.fsPort;
+    const availableBytes = port.availableBytes;
+    let spaceChecks = 0;
+    try {
+      port.availableBytes = async () => { spaceChecks++; return 0; };
+      const noSpace = await plugin.compressor.compress(jpegFile, plugin.settings);
+      assert.equal(spaceChecks, 1);
+      assert.equal(noSpace.skipReason, "insufficient_space");
+      assert(!fs.existsSync(jpegOutputPath), "A failed space check published output");
+      assert.deepEqual(fs.readFileSync(path.join(wasmCompressionTemp, jpegFile.path)), Buffer.from(jpegInput));
+    } finally {
+      port.availableBytes = availableBytes;
+    }
+    const jpegResult = await plugin.compressor.compress(jpegFile, plugin.settings);
     assert(jpegResult.success === true, `JPEG WASM compression failed: ${jpegResult.error}`);
     assert(jpegResult.savings > 0, `JPEG WASM compression did not report savings: ${jpegResult.savings}`);
     assert(fs.statSync(jpegOutputPath).size < fs.statSync(path.join(wasmCompressionTemp, "Images", "wasm-smoke.jpg")).size, "JPEG WASM output is not smaller than original");
@@ -4221,8 +3656,9 @@ try {
       { initDelayMs: 25 },
       { initDelayMs: 25 }
     ], staggeredInitWorkers), 4);
+    assert(staggeredInitWorkers.length === 0, "An idle worker pool started codecs before the first request");
     const staggeredReadyPromise = plugin.compressor.ensureWasmReady();
-    assert(staggeredInitWorkers.length === 1, `Worker pool did not start with a single eager slot: ${staggeredInitWorkers.length}`);
+    assert(staggeredInitWorkers.length === 1, `First request did not start a single slot: ${staggeredInitWorkers.length}`);
     await new Promise((resolve) => originalGlobals.setTimeout(resolve, 5));
     assert(staggeredInitWorkers.length === 1, `Worker pool initialized extra slots before the first slot settled: ${staggeredInitWorkers.length}`);
     await staggeredReadyPromise;
@@ -4440,7 +3876,7 @@ try {
     plugin.app.vault.adapter.path.absolute = originalVaultAbsolutePath;
     global.setTimeout = previousSetTimeout;
     global.clearTimeout = previousClearTimeout;
-    fs.rmSync(wasmCompressionTemp, { recursive: true, force: true });
+    removeTestDirectory(wasmCompressionTemp);
   }
 
   const originalCachedRead = plugin.app.vault.cachedRead;
@@ -4567,7 +4003,7 @@ try {
     resolveRenderFenceStats(renderFenceStats);
     await fencedRender;
     assert(renderFenceTab.containerEl.children.length === childrenAtStatsDispose, "Disposed settings render created DOM after getStatsSnapshot resolved");
-    assert(renderFenceTab._renderRootsCleanups.length === 0 && renderFenceTab._savingsTooltipCleanups.length === 0, "Disposed settings render retained render-scoped listeners after stats resolution");
+    assert(renderFenceTab.rootListeners === null && renderFenceTab.savingsView.cleanups.length === 0, "Disposed settings render retained render-scoped listeners after stats resolution");
   } finally {
     plugin.getStatsSnapshot = originalGetStatsSnapshot;
   }
@@ -4594,14 +4030,38 @@ try {
     resolveAvailableBackups([]);
     await fencedBackupRender;
     assert(backupRenderFenceTab.containerEl.children.length === childrenAtBackupDispose, "Disposed settings render created DOM after backup discovery resolved");
-    assert(backupRenderFenceTab._renderRootsCleanups.length === 0 && backupRenderFenceTab._savingsTooltipCleanups.length === 0, "Disposed backup render retained render-scoped listeners");
+    assert(backupRenderFenceTab.rootListeners === null && backupRenderFenceTab.savingsView.cleanups.length === 0, "Disposed backup render retained render-scoped listeners");
   } finally {
+    plugin.getStatsSnapshot = originalGetStatsSnapshot;
+    plugin.cache.getAvailableBackups = originalGetAvailableBackupsForRenderFence;
+  }
+
+  const overlappingStatsTab = new SettingsTabClass(plugin.app, plugin);
+  try {
+    plugin.getStatsSnapshot = async () => renderFenceStats;
+    plugin.cache.getAvailableBackups = async () => [];
+    await overlappingStatsTab.renderSettings();
+    const statsReads = [];
+    plugin.getStatsSnapshot = () => new Promise(resolve => statsReads.push(resolve));
+    const older = overlappingStatsTab.updateStats();
+    const newer = overlappingStatsTab.updateStats();
+    const newest = { ...renderFenceStats, totalImages: 58 };
+    statsReads[1](newest);
+    await newer;
+    statsReads[0](renderFenceStats);
+    await older;
+    assert.equal(overlappingStatsTab.currentStatsSnapshot, newest, "An older refresh replaced current legacy settings statistics");
+  } finally {
+    overlappingStatsTab.hide();
     plugin.getStatsSnapshot = originalGetStatsSnapshot;
     plugin.cache.getAvailableBackups = originalGetAvailableBackupsForRenderFence;
   }
 
   const automationFenceTab = new SettingsTabClass(plugin.app, plugin);
   const originalSettingForAutomationFence = ObsidianMock.Setting;
+  const originalApiVersionCheck = ObsidianMock.requireApiVersion;
+  const sliderValues = [];
+  const tooltipValues = [];
   const originalSaveSettingsForAutomationFence = plugin.saveSettings;
   const originalBackgroundSettingForAutomationFence = plugin.settings.autoBackgroundCompression;
   const automationToggleCallbacks = [];
@@ -4621,6 +4081,7 @@ try {
       setName() { return this; }
       setDesc() { return this; }
       setHeading() { return this; }
+      addText() { return this; }
       addToggle(builder) {
         const component = {
           setValue() { return this; },
@@ -4632,8 +4093,8 @@ try {
       addSlider(builder) {
         const component = {
           setLimits() { return this; },
-          setValue() { return this; },
-          setDynamicTooltip() { return this; },
+          setValue(value) { this.value = value; sliderValues.push(value); return this; },
+          setDynamicTooltip() { tooltipValues.push(this.value); return this; },
           onChange() { return this; }
         };
         builder(component);
@@ -4649,7 +4110,19 @@ try {
         resolveAutomationSave = resolve;
       });
     };
-    automationFenceTab.renderAutomationSection(automationFenceTab.containerEl, automationFenceTab._renderGeneration);
+    const expectedSliderValues = [
+      plugin.settings.jpegQuality, plugin.settings.autoBackgroundThreshold,
+      plugin.settings.inactivityThresholdMinutes, plugin.settings.autoBackupsRetentionDays,
+      plugin.settings.autoMoveCompressedThreshold
+    ];
+    for (const inlineValues of [false, true]) {
+      ObsidianMock.requireApiVersion = (version) => version === "1.13.1" ? inlineValues : originalApiVersionCheck(version);
+      sliderValues.length = tooltipValues.length = automationToggleCallbacks.length = 0;
+      automationFenceTab.renderQualitySection(automationFenceTab.containerEl);
+      automationFenceTab.renderAutomationSection(automationFenceTab.containerEl, automationFenceTab._renderGeneration);
+      assert.deepEqual(sliderValues, expectedSliderValues, "Slider values must reflect saved settings");
+      assert.deepEqual(tooltipValues, inlineValues ? [] : expectedSliderValues, "Only older hosts need dynamic slider tooltips");
+    }
     assert(automationToggleCallbacks.length >= 2, "Automation render did not expose the background-compression toggle callback");
     const visibilityCallsBeforeAsyncSave = automationVisibilityCalls.length;
     const staleAutomationSave = automationToggleCallbacks[1](true);
@@ -4660,6 +4133,7 @@ try {
     assert(automationVisibilityCalls.length === visibilityCallsBeforeAsyncSave, "An automation toggle mutated detached settings DOM after its save resolved");
   } finally {
     resolveAutomationSave?.();
+    ObsidianMock.requireApiVersion = originalApiVersionCheck;
     ObsidianMock.Setting = originalSettingForAutomationFence;
     plugin.saveSettings = originalSaveSettingsForAutomationFence;
     plugin.settings.autoBackgroundCompression = originalBackgroundSettingForAutomationFence;
@@ -4859,40 +4333,39 @@ try {
 
   const originalSettingsContainerWindow = settingsTab.containerEl.win;
   const originalPluginSaveSettingsForWindowOwnership = plugin.saveSettings;
-  const popoutTimerCallbacks = new Map();
-  const popoutClearedTimers = [];
-  let nextPopoutTimer = 40;
-  const popoutTimerWindow = {
-    setTimeout(callback, delay) {
-      const timer = nextPopoutTimer;
-      nextPopoutTimer += 1;
-      popoutTimerCallbacks.set(timer, { callback, delay });
-      return timer;
-    },
-    clearTimeout(timer) {
-      popoutClearedTimers.push(timer);
-      popoutTimerCallbacks.delete(timer);
-    }
-  };
+  const mainSetTimeout = window.setTimeout;
+  const mainClearTimeout = window.clearTimeout;
   let popoutFlushSaveCalls = 0;
+  let mainTimer;
   try {
-    settingsTab.containerEl.win = popoutTimerWindow;
+    settingsTab.containerEl.win = { setTimeout: () => 40, clearTimeout() {} };
+    window.setTimeout = (callback, delay) => {
+      mainTimer = { callback, delay, cleared: false };
+      return 40;
+    };
+    window.clearTimeout = (timer) => {
+      if (timer === 40 && mainTimer) mainTimer.cleared = true;
+    };
     plugin.saveSettings = async () => {
-      popoutFlushSaveCalls += 1;
+      popoutFlushSaveCalls++;
     };
     settingsTab.debouncedSaveSettings(275);
-    const [popoutTimer] = popoutTimerCallbacks.keys();
-    assert(popoutTimerCallbacks.get(popoutTimer)?.delay === 275, "Settings debounce timer was not scheduled on the owning popout window");
+    assert(mainTimer?.delay === 275, "Closing a popout can cancel an accepted settings save");
+    settingsTab.containerEl.win = null;
+    mainTimer.callback();
+    await Promise.resolve();
+    assert(popoutFlushSaveCalls === 1, "The settings save was lost with the popout");
+    settingsTab.debouncedSaveSettings(275);
     settingsTab.flushPendingSaveSettings();
     await Promise.resolve();
-    assert(popoutClearedTimers.includes(popoutTimer), "Settings debounce timer was not cleared through the same popout window");
-    assert(popoutFlushSaveCalls === 1, `Settings popout timer flush saved ${popoutFlushSaveCalls} times instead of once`);
-    assert(settingsTab.saveSettingsDebounceWindow === null, "Settings debounce retained a stale owning window after flush");
+    assert(mainTimer.cleared, "Flushing did not cancel the main-window settings timer");
+    assert(popoutFlushSaveCalls === 2, "A settings change was duplicated or lost on close");
   } finally {
+    window.setTimeout = mainSetTimeout;
+    window.clearTimeout = mainClearTimeout;
     settingsTab.containerEl.win = originalSettingsContainerWindow;
     plugin.saveSettings = originalPluginSaveSettingsForWindowOwnership;
     settingsTab.saveSettingsDebounceTimer = null;
-    settingsTab.saveSettingsDebounceWindow = null;
   }
 
   const createCollidingTimerWindow = () => {
@@ -5514,215 +4987,7 @@ try {
     plugin.backgroundCompressionService.isBackgroundCompressionRunning = false;
   }
 
-  const originalGetActiveDocumentForMenu = plugin.getActiveDocument;
-  const originalGetActiveWindowForMenu = plugin.getActiveWindow;
-  const originalGetCompressedFilesCountForMenu = plugin.moveService.getCompressedFilesCount;
-  const originalMoveCompressedToFilesForMenu = plugin.moveService.moveCompressedToFiles;
-  const menuDocument = {
-    body: createMockElement(),
-    _listeners: {},
-    createElement: () => createMockElement(),
-    addEventListener(name, callback) {
-      this._listeners[name] = this._listeners[name] || [];
-      this._listeners[name].push(callback);
-    },
-    removeEventListener(name, callback) {
-      this._listeners[name] = (this._listeners[name] || []).filter((listener) => listener !== callback);
-    }
-  };
-  const menuWindow = {
-    innerWidth: 1200,
-    innerHeight: 800,
-    _listeners: {},
-    addEventListener(name, callback) {
-      this._listeners[name] = this._listeners[name] || [];
-      this._listeners[name].push(callback);
-    },
-    removeEventListener(name, callback) {
-      this._listeners[name] = (this._listeners[name] || []).filter((listener) => listener !== callback);
-    }
-  };
-  let statusMenuMoveCalls = 0;
-  const createVisibleStatusMenuTarget = () => {
-    const target = createMockElement();
-    target.getBoundingClientRect = () => ({ left: 25, top: 120, width: 80, height: 20, bottom: 140 });
-    return target;
-  };
-  try {
-    plugin.getActiveDocument = () => menuDocument;
-    plugin.getActiveWindow = () => menuWindow;
-    plugin.setWindowTimeout = (callback) => {
-      callback();
-      return null;
-    };
-    plugin.moveService.getCompressedFilesCount = async () => 1;
-    plugin.moveService.moveCompressedToFiles = async () => {
-      statusMenuMoveCalls += 1;
-    };
-    const hiddenStatusMenuTarget = createMockElement();
-    const hiddenStatusMenuWarnings = captureConsoleWarn();
-    try {
-      await plugin.statusBarController.showMenu({ target: hiddenStatusMenuTarget, preventDefault() {} });
-    } finally {
-      hiddenStatusMenuWarnings.restore();
-    }
-    assert(hiddenStatusMenuWarnings.messages.some((message) => message.includes("Status menu skipped because the status bar item is not visible")), "Hidden status menu did not emit the expected warning");
-    assert(menuDocument.body.children.length === 0, "Status menu rendered for a hidden zero-size status bar item");
-    await plugin.statusBarController.showMenu({ target: createVisibleStatusMenuTarget(), preventDefault() {} });
-    const menu = menuDocument.body.children[0];
-    assert(menu.attributes.role === "menu", "Status menu is missing role=menu");
-    const moveItem = menu.children[menu.children.length - 1];
-    assert(moveItem.tag === "button", "Status menu action is not rendered as a button");
-    assert(moveItem.type === "button", "Status menu action button is missing type=button");
-    assert(moveItem.attributes.role === "menuitem", "Status menu action button is missing role=menuitem");
-    assert(plugin.statusBarItem.attributes["aria-expanded"] === "true", "Status bar aria-expanded did not change when menu opened");
-    moveItem.dispatchEvent("click");
-    assert(statusMenuMoveCalls === 1, "Status menu item did not run its action");
-    assert(!menuDocument.body.contains(menu), "Status menu click did not remove the menu");
-    assert(plugin.statusBarItem.attributes["aria-expanded"] === "false", "Status bar aria-expanded did not reset after menu action");
-    assert((menuDocument._listeners.click || []).length === 0, "Status menu click left document click listeners behind");
-    assert((menuDocument._listeners.keydown || []).length === 0, "Status menu click left document keydown listeners behind");
-    assert((menuWindow._listeners.blur || []).length === 0, "Status menu click left window blur listeners behind");
-
-    await plugin.statusBarController.showMenu({ keyboard: true, returnFocusTo: plugin.statusBarItem, target: createVisibleStatusMenuTarget() });
-    const keyboardMenu = menuDocument.body.children[0];
-    const firstKeyboardItem = keyboardMenu.children[1];
-    const keyboardMoveItem = keyboardMenu.children[keyboardMenu.children.length - 1];
-    assert(firstKeyboardItem.focused === true, "Keyboard-opened status menu did not focus the first menu item");
-    let enterPreventedForMenuItem = false;
-    keyboardMoveItem.dispatchEvent("keydown", {
-      key: "Enter",
-      preventDefault() {
-        enterPreventedForMenuItem = true;
-      }
-    });
-    assert(enterPreventedForMenuItem && statusMenuMoveCalls === 2, "Status menu Enter key did not run item action");
-    assert(!menuDocument.body.contains(keyboardMenu), "Status menu Enter action did not close the menu");
-
-    await plugin.statusBarController.showMenu({ keyboard: true, returnFocusTo: plugin.statusBarItem, target: createVisibleStatusMenuTarget() });
-    const escapeMenu = menuDocument.body.children[0];
-    plugin.statusBarItem.focused = false;
-    let escapePreventedForMenu = false;
-    menuDocument._listeners.keydown[0]?.({
-      key: "Escape",
-      preventDefault() {
-        escapePreventedForMenu = true;
-      },
-      stopPropagation() {},
-      stopImmediatePropagation() {}
-    });
-    assert(escapePreventedForMenu, "Status menu Escape key did not prevent default");
-    assert(!menuDocument.body.contains(escapeMenu), "Status menu Escape key did not close the menu");
-    assert(plugin.statusBarItem.focused === true, "Status menu Escape key did not restore focus");
-    assert(plugin.statusBarItem.attributes["aria-expanded"] === "false", "Status bar aria-expanded did not reset after Escape");
-
-    menuWindow.innerWidth = 800;
-    menuWindow.innerHeight = 600;
-    const edgeStatusMenuTarget = createMockElement();
-    edgeStatusMenuTarget.getBoundingClientRect = () => ({ left: 790, top: 580, width: 20, height: 20, bottom: 600 });
-    await plugin.statusBarController.showMenu({ target: edgeStatusMenuTarget, preventDefault() {} });
-    const edgeMenu = menuDocument.body.children[0];
-    const edgeLeft = Number.parseInt(edgeMenu.style.getPropertyValue("--local-image-compress-status-menu-left"), 10);
-    const edgeTop = Number.parseInt(edgeMenu.style.getPropertyValue("--local-image-compress-status-menu-top"), 10);
-    assert(edgeLeft === 430, `Right-edge status menu left was not clamped to the viewport: ${edgeLeft}`);
-    assert(edgeTop >= 10 && edgeTop <= 430, `Bottom-edge status menu top was not clamped to the viewport: ${edgeTop}`);
-    plugin.statusBarController.closeMenu();
-
-    const capturedMenuDocument = {
-      body: createMockElement(),
-      _listeners: {},
-      createElement() {
-        const element = createMockElement();
-        element.ownerDocumentName = "captured";
-        return element;
-      },
-      addEventListener(name, callback) {
-        this._listeners[name] = this._listeners[name] || [];
-        this._listeners[name].push(callback);
-      },
-      removeEventListener(name, callback) {
-        this._listeners[name] = (this._listeners[name] || []).filter((listener) => listener !== callback);
-      }
-    };
-    const switchedMenuDocument = {
-      body: createMockElement(),
-      createElement() {
-        const element = createMockElement();
-        element.ownerDocumentName = "switched";
-        return element;
-      },
-      addEventListener() {},
-      removeEventListener() {}
-    };
-    let activeDocumentReadsDuringMenuOpen = 0;
-    plugin.getActiveDocument = () => {
-      activeDocumentReadsDuringMenuOpen += 1;
-      return activeDocumentReadsDuringMenuOpen <= 2 ? capturedMenuDocument : switchedMenuDocument;
-    };
-    await plugin.statusBarController.showMenu({ target: createVisibleStatusMenuTarget(), preventDefault() {} });
-    assert(activeDocumentReadsDuringMenuOpen === 2, "Status menu re-read activeDocument after async count lookup");
-    assert(capturedMenuDocument.body.children.length === 1 && switchedMenuDocument.body.children.length === 0, "Status menu was created in a different document than the one captured at open");
-    plugin.statusBarController.closeMenu();
-  } finally {
-    plugin.getActiveDocument = originalGetActiveDocumentForMenu;
-    plugin.getActiveWindow = originalGetActiveWindowForMenu;
-    plugin.moveService.getCompressedFilesCount = originalGetCompressedFilesCountForMenu;
-    plugin.moveService.moveCompressedToFiles = originalMoveCompressedToFilesForMenu;
-    plugin.setWindowTimeout = originalSetWindowTimeoutForNewFile;
-  }
-
-  const deferredMenuDocument = {
-    body: createMockElement(),
-    _listeners: {},
-    createElement: () => createMockElement(),
-    addEventListener(name, callback) {
-      this._listeners[name] = this._listeners[name] || [];
-      this._listeners[name].push(callback);
-    },
-    removeEventListener(name, callback) {
-      this._listeners[name] = (this._listeners[name] || []).filter((listener) => listener !== callback);
-    }
-  };
-  const deferredMenuWindow = {
-    innerWidth: 1200,
-    _listeners: {},
-    addEventListener(name, callback) {
-      this._listeners[name] = this._listeners[name] || [];
-      this._listeners[name].push(callback);
-    },
-    removeEventListener(name, callback) {
-      this._listeners[name] = (this._listeners[name] || []).filter((listener) => listener !== callback);
-    }
-  };
-  const deferredMenuTimers = [];
-  try {
-    plugin.getActiveDocument = () => deferredMenuDocument;
-    plugin.getActiveWindow = () => deferredMenuWindow;
-    plugin.setWindowTimeout = (callback, delay) => {
-      const timer = { callback, delay, cleared: false };
-      deferredMenuTimers.push(timer);
-      return timer;
-    };
-    plugin.clearWindowTimeout = (timer) => {
-      if (timer) timer.cleared = true;
-    };
-    plugin.getCompressedFilesCount = async () => 0;
-    await plugin.statusBarController.showMenu({ target: createVisibleStatusMenuTarget(), preventDefault() {} });
-    assert(deferredMenuTimers.length === 1, `Status menu did not schedule exactly one deferred click listener: ${deferredMenuTimers.length}`);
-    plugin.statusBarController.closeMenu();
-    assert(deferredMenuTimers[0].cleared === true, "closeMenu() did not cancel the deferred status-menu click listener");
-    assert(deferredMenuDocument.body.children.length === 0, "closeMenu() left the status menu DOM behind");
-    assert((deferredMenuDocument._listeners.click || []).length === 0, "closeMenu() left document click listeners behind");
-    assert((deferredMenuDocument._listeners.keydown || []).length === 0, "closeMenu() left document keydown listeners behind");
-    assert((deferredMenuWindow._listeners.blur || []).length === 0, "closeMenu() left window blur listeners behind");
-  } finally {
-    plugin.getActiveDocument = originalGetActiveDocumentForMenu;
-    plugin.getActiveWindow = originalGetActiveWindowForMenu;
-    plugin.getCompressedFilesCount = originalGetCompressedFilesCountForMenu;
-    plugin.setWindowTimeout = originalSetWindowTimeoutForNewFile;
-    plugin.clearWindowTimeout = originalClearWindowTimeoutForNewFile;
-    plugin.statusBarController.closeMenu();
-  }
+  await runStatusBarChecks({ plugin, captureConsoleWarn });
 
   let counts;
   plugin.settings.outputFolder = "Compressed";
@@ -5785,6 +5050,14 @@ try {
     createMockFile("foo/sub/c.jpg", 100000, 1),
     createMockFile("foobar/b.png", 100000, 1)
   ]);
+  const originalFolderLookup = plugin.app.vault.getAbstractFileByPath;
+  const originalRootLookup = plugin.app.vault.getRoot;
+  const mockChild = file => Object.assign(new ObsidianMock.TFile(), file);
+  const mockFolder = (path, children) => Object.assign(new ObsidianMock.TFolder(), { path, children });
+  plugin.app.vault.getAbstractFileByPath = name => name === "foo"
+    ? mockFolder("foo", [mockChild(plugin.app._files[0]), mockFolder("foo/sub", [mockChild(plugin.app._files[1])])])
+    : originalFolderLookup(name);
+  plugin.app.vault.getRoot = () => mockFolder("/", [mockChild(plugin.app._files[0]), mockFolder("images", [mockChild(plugin.app._files[1])])]);
   await plugin.compressImagesInFolderPath("foo", true);
   assert(
     JSON.stringify(folderBatchPaths) === JSON.stringify(["foo/a.png", "foo/sub/c.jpg"]),
@@ -5799,6 +5072,8 @@ try {
     JSON.stringify(folderBatchPaths) === JSON.stringify(["root.png"]),
     `Root non-recursive folder match captured wrong files: ${folderBatchPaths.join(", ")}`
   );
+  plugin.app.vault.getAbstractFileByPath = originalFolderLookup;
+  plugin.app.vault.getRoot = originalRootLookup;
   plugin.processBatchCompression = originalProcessBatchCompression;
   plugin.isImageFileAndNotCompressed = originalIsImageFileAndNotCompressed;
 
@@ -5859,7 +5134,7 @@ try {
     console.error = originalConsoleErrorForCompressedScan;
   }
 
-  const moveCountTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-count-"));
+  const moveCountTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-count-"));
   try {
     plugin.settings.outputFolder = "Compressed";
     plugin.app.vault.adapter.basePath = moveCountTemp;
@@ -5876,7 +5151,7 @@ try {
     assert(movableCount === 2, `Move count did not find basename fallback originals: ${movableCount}`);
     assert(plugin.app._getFilesCalls === 1, `Move count rebuilt original lookup too many times: ${plugin.app._getFilesCalls}`);
   } finally {
-    fs.rmSync(moveCountTemp, { recursive: true, force: true });
+    removeTestDirectory(moveCountTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
@@ -5997,7 +5272,7 @@ try {
     assert(plugin.imageIndex.isReady() === true, "ImageIndex rebuild did not restore ready=true after completion");
     const readyRacePaths = plugin.imageIndex.getAllFiles().map((file) => file.path).sort();
     assert(readyRacePaths.includes("Race/new-during-rebuild.png"), "ImageIndex rebuild lost an upsert that happened during rebuild");
-    plugin.imageIndex.ready = false;
+    plugin.imageIndex.cancelPendingWork();
     await plugin.imageIndex.upsert(createMockFile("Race/fresh-delta-before-rebuild.png", 25000, 1000), plugin.cache);
     assert(plugin.imageIndex.isReady() === false, "ImageIndex upsert marked a fresh index ready without a rebuild");
 
@@ -6686,7 +5961,7 @@ try {
     plugin.backgroundCompressionService.inactivityTimer = null;
   }
 
-  const migrationTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-migration-"));
+  const migrationTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-migration-"));
   const originalCacheFile = plugin.cache.cacheFile;
   const originalCacheBackupsDir = plugin.cache.cacheBackupsDir;
   const originalCacheData = plugin.cache.cacheData;
@@ -6773,18 +6048,19 @@ try {
     assert(migratedSkippedEntry.state === "skipped", "Legacy skipped flag was not migrated to canonical state");
     assert(migratedSkippedEntry.skipReason === "pngquant_quality_failed" && !Object.prototype.hasOwnProperty.call(migratedSkippedEntry, "reason"), "Legacy cache reason was not migrated to skipReason");
     assert(!Object.prototype.hasOwnProperty.call(migratedSkippedEntry, "skipped"), "Legacy skipped flag survived cache migration");
-    plugin.cache.cacheData.entries["v2:malformed-no-path"] = { timestamp: 1 };
+    plugin.cache.cacheData.entries = { ...plugin.cache.cacheData.entries, ["v2:malformed-no-path"]: { timestamp: 1 } };
     assert(!plugin.cache.getEntriesByPathMap().has(""), "Cache path map indexed a malformed empty-path entry");
     const migrationBackups = fs.readdirSync(path.join(migrationTemp, "cache-backups")).filter((name) => name.startsWith("tinyLocal-cache-backup-"));
     assert(migrationBackups.length === 1, "Cache migration did not create a backup");
   } finally {
+    await plugin.cache.lastAccessSavePromise;
     restoreCacheTestPaths();
     plugin.app._files = originalFilesForMigration;
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(migrationTemp, { recursive: true, force: true });
+    removeTestDirectory(migrationTemp);
   }
 
-  const migrationRevisionTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-migration-revision-"));
+  const migrationRevisionTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-migration-revision-"));
   const originalCreateBackupForMigrationRevision = plugin.cache.createBackup;
   try {
     const migrationRevisionFile = path.join(migrationRevisionTemp, "tinyLocal-cache.json");
@@ -6797,11 +6073,12 @@ try {
     setCacheTestFile(migrationRevisionFile);
     let injectedNewerMigration = false;
     plugin.cache.createBackup = async () => {
-      await originalCreateBackupForMigrationRevision.call(plugin.cache);
+      const backedUp = await originalCreateBackupForMigrationRevision.call(plugin.cache);
       if (!injectedNewerMigration) {
         injectedNewerMigration = true;
         fs.writeFileSync(migrationRevisionFile, newerMigrationPayload);
       }
+      return backedUp;
     };
     await plugin.cache.loadCache();
     assert(injectedNewerMigration, "Cache migration revision test did not inject a concurrent writer");
@@ -6811,10 +6088,10 @@ try {
     plugin.cache.createBackup = originalCreateBackupForMigrationRevision;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(migrationRevisionTemp, { recursive: true, force: true });
+    removeTestDirectory(migrationRevisionTemp);
   }
 
-  const repairRevisionTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-repair-revision-"));
+  const repairRevisionTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-repair-revision-"));
   const originalWriteCacheFileAtomicForRepairRevision = plugin.cache.writeCacheFileAtomic;
   try {
     const repairRevisionFile = path.join(repairRevisionTemp, "tinyLocal-cache.json");
@@ -6841,10 +6118,10 @@ try {
     plugin.cache.writeCacheFileAtomic = originalWriteCacheFileAtomicForRepairRevision;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(repairRevisionTemp, { recursive: true, force: true });
+    removeTestDirectory(repairRevisionTemp);
   }
 
-  const cacheContentIdentityTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-content-identity-"));
+  const cacheContentIdentityTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-content-identity-"));
   try {
     setCacheTestFile(path.join(cacheContentIdentityTemp, "tinyLocal-cache.json"));
     const contentIdentityPath = "Images/content-identity.bin";
@@ -6878,10 +6155,10 @@ try {
   } finally {
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(cacheContentIdentityTemp, { recursive: true, force: true });
+    removeTestDirectory(cacheContentIdentityTemp);
   }
 
-  const corruptCacheTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-corrupt-cache-"));
+  const corruptCacheTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-corrupt-cache-"));
   try {
     const corruptCacheFile = path.join(corruptCacheTemp, "tinyLocal-cache.json");
     fs.writeFileSync(corruptCacheFile, "{ invalid json");
@@ -6934,7 +6211,7 @@ try {
       plugin.cache.writeCacheFileAtomic = async () => {
         throw new Error("simulated async recovery write failure");
       };
-      await plugin.cache.loadCache();
+      await assert.rejects(plugin.cache.loadCache(), /simulated async recovery write failure/);
       assert(plugin.cache.brokenCacheBackupPath, "Async recovery write failure did not keep a broken cache backup path");
       assert(fs.existsSync(plugin.getPlatformPorts().fs.resolvePath(plugin.cache.brokenCacheBackupPath)), "Async recovery write failure did not preserve a broken cache copy");
       assert(fs.readFileSync(recoveryAsyncCacheFile, "utf8") === "{ invalid recovery async", "Async recovery write failure unexpectedly rewrote the corrupt cache");
@@ -6945,7 +6222,7 @@ try {
       plugin.cache.persistPendingCacheWriteSync = () => {
         throw new Error("simulated sync pending-journal failure");
       };
-      plugin.cache.loadCacheSync();
+      assert.throws(() => plugin.cache.loadCacheSync(), /simulated sync pending-journal failure/);
       assert(plugin.cache.brokenCacheBackupPath, "Sync recovery write failure did not keep a broken cache backup path");
       assert(fs.existsSync(plugin.getPlatformPorts().fs.resolvePath(plugin.cache.brokenCacheBackupPath)), "Sync recovery write failure did not preserve a broken cache copy");
       assert(fs.readFileSync(recoverySyncCacheFile, "utf8") === "{ invalid recovery sync", "Sync recovery write failure unexpectedly rewrote the corrupt cache");
@@ -6961,7 +6238,7 @@ try {
     plugin.cache.cacheData = originalCacheData;
     plugin.cache.lastLoadError = null;
     plugin.cache.brokenCacheBackupPath = null;
-    fs.rmSync(corruptCacheTemp, { recursive: true, force: true });
+    removeTestDirectory(corruptCacheTemp);
   }
 
   const originalFilesForCompaction = plugin.app._files;
@@ -7021,6 +6298,7 @@ try {
     };
     plugin.cache.createBackup = async () => {
       compactionBackupCalls += 1;
+      return true;
     };
     plugin.cache.saveCache = async (options) => {
       compactionSaveCalls += 1;
@@ -7041,7 +6319,7 @@ try {
     assert(plugin.cache.cacheData.entries[movedLeftKey] && plugin.cache.cacheData.entries[movedRightKey], "Cache compaction removed ambiguous moved records");
     assert(JSON.stringify(md5Paths) === JSON.stringify([ambiguousFile.path]), `Cache compaction hashed unexpected states: ${JSON.stringify(md5Paths)}`);
     assert(compactionBackupCalls === 1 && compactionSaveCalls === 1, "Cache compaction did not create exactly one backup and one save");
-    assert(compactionSaveOptions?.mergeDiskEntries === false && compactionSaveOptions?.authoritative === true, "Cache compaction save was not authoritative");
+    assert(compactionSaveOptions?.mergeDiskEntries === true && !compactionSaveOptions.authoritative, "Cache compaction would discard unrelated synced entries");
 
     const secondCompactionResult = await plugin.cache.compactCache();
     assert(secondCompactionResult.removed === 0, "Cache compaction removed ambiguous/current entries on a repeated pass");
@@ -7049,14 +6327,15 @@ try {
 
     const replacementRaceKey = "modern:replacement-race";
     const newerReplacementEntry = { path: "Missing/replacement-race.png", state: "moved", processedMtime: 99, processedSize: 9, timestamp: 99 };
-    plugin.cache.cacheData.entries[replacementRaceKey] = { path: "Missing/replacement-race.png", state: "skipped", sourceMtime: 1, sourceSize: 10, timestamp: 1 };
+    plugin.cache.cacheData.entries = { ...plugin.cache.cacheData.entries, [replacementRaceKey]: { path: "Missing/replacement-race.png", state: "skipped", sourceMtime: 1, sourceSize: 10, timestamp: 1 } };
     let replacementRaceInjected = false;
     plugin.cache.createBackup = async () => {
       compactionBackupCalls += 1;
       if (!replacementRaceInjected) {
         replacementRaceInjected = true;
-        plugin.cache.cacheData.entries[replacementRaceKey] = newerReplacementEntry;
+        plugin.cache.cacheData.entries = { ...plugin.cache.cacheData.entries, [replacementRaceKey]: newerReplacementEntry };
       }
+      return true;
     };
     const savesBeforeReplacementRace = compactionSaveCalls;
     const replacementRaceResult = await plugin.cache.compactCache();
@@ -7064,8 +6343,8 @@ try {
     assert(plugin.cache.cacheData.entries[replacementRaceKey] === newerReplacementEntry, "Cache compaction deleted a newer replacement of the same key");
     assert(compactionSaveCalls === savesBeforeReplacementRace, "Cache compaction persisted a stale deletion after key replacement");
 
-    plugin.cache.cacheData.entries["deleted:modern"] = { path: "Deleted/child.png", state: "skipped", sourceMtime: 1, sourceSize: 10 };
-    plugin.cache.cacheData.entries["deleted:legacy"] = { path: "Deleted/legacy.png", state: "processed", timestamp: 1 };
+    plugin.cache.cacheData.entries = { ...plugin.cache.cacheData.entries, ["deleted:modern"]: { path: "Deleted/child.png", state: "skipped", sourceMtime: 1, sourceSize: 10 } };
+    plugin.cache.cacheData.entries = { ...plugin.cache.cacheData.entries, ["deleted:legacy"]: { path: "Deleted/legacy.png", state: "processed", timestamp: 1 } };
     const deletedPathResult = await plugin.cache.compactDeletedPath("Deleted");
     assert(deletedPathResult.removed === 1 && !plugin.cache.cacheData.entries["deleted:modern"], "Point compaction did not remove a deleted modern child entry");
     assert(plugin.cache.getMutationRevision(plugin.cache.cacheData.tombstones?.["deleted:modern"]), "Point compaction deleted an entry without a logical tombstone");
@@ -7090,7 +6369,7 @@ try {
     plugin.cache.cacheData = originalCacheData;
   }
 
-  const failedCacheCommitTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-failed-cache-commit-"));
+  const failedCacheCommitTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-failed-cache-commit-"));
   const originalFilesForFailedCacheCommit = plugin.app._files;
   const originalCacheDataForFailedCacheCommit = plugin.cache.cacheData;
   const originalSaveCacheForFailedCacheCommit = plugin.cache.saveCache;
@@ -7228,14 +6507,17 @@ try {
 
     const clearKey = plugin.cache.buildCacheKey("Images/save-failed-clear.png", MOCK_MD5, 14);
     plugin.cache.cacheData = plugin.cache.getEmptyCacheData();
-    plugin.cache.cacheData.entries[clearKey] = {
-      path: "Images/save-failed-clear.png",
-      md5: MOCK_MD5,
-      mtime: 14,
-      sourceMtime: 14,
-      sourceSize: 100,
-      state: "skipped",
-      timestamp: 14
+    plugin.cache.cacheData.entries = {
+      ...plugin.cache.cacheData.entries,
+      [clearKey]: {
+        path: "Images/save-failed-clear.png",
+        md5: MOCK_MD5,
+        mtime: 14,
+        sourceMtime: 14,
+        sourceSize: 100,
+        state: "skipped",
+        timestamp: 14
+      }
     };
     const clearCacheBefore = plugin.cache.serializeForDisk();
     const clearResult = await plugin.cache.clearCache();
@@ -7244,19 +6526,23 @@ try {
 
     plugin.app._files = [];
     plugin.cache.cacheData = plugin.cache.getEmptyCacheData();
-    plugin.cache.cacheData.entries["missing:save-failed-compaction"] = {
-      path: "Missing/save-failed-compaction.png",
-      md5: MOCK_MD5,
-      mtime: 15,
-      sourceMtime: 15,
-      sourceSize: 100,
-      state: "skipped",
-      timestamp: 15
+    plugin.cache.cacheData.entries = {
+      ...plugin.cache.cacheData.entries,
+      ["missing:save-failed-compaction"]: {
+        path: "Missing/save-failed-compaction.png",
+        md5: MOCK_MD5,
+        mtime: 15,
+        sourceMtime: 15,
+        sourceSize: 100,
+        state: "skipped",
+        timestamp: 15
+      }
     };
     const compactionCacheBefore = plugin.cache.serializeForDisk();
     let failedCompactionBackupCalls = 0;
     plugin.cache.createBackup = async () => {
       failedCompactionBackupCalls += 1;
+      return true;
     };
     const failedCompactionResult = await plugin.cache.compactCache();
     assert.deepEqual(
@@ -7275,7 +6561,7 @@ try {
     plugin.cache.cacheData = originalCacheDataForFailedCacheCommit;
     plugin.app._files = originalFilesForFailedCacheCommit;
     restoreCacheTestPaths();
-    fs.rmSync(failedCacheCommitTemp, { recursive: true, force: true });
+    removeTestDirectory(failedCacheCommitTemp);
   }
 
   const validCacheBackupNames = [
@@ -7298,7 +6584,7 @@ try {
     assert(!plugin.cache.isValidBackupFileName(backupName), `Invalid cache backup filename was accepted: ${backupName}`);
   }
 
-  const restoreTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-restore-"));
+  const restoreTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-restore-"));
   try {
     const restoreCacheFile = path.join(restoreTemp, "tinyLocal-cache.json");
     const restoreBackupDir = path.join(restoreTemp, "cache-backups");
@@ -7352,6 +6638,30 @@ try {
       assert.equal(fs.readFileSync(restoreCacheFile, "utf8"), restoredCacheSnapshot, "Desktop safety-backup failure changed the current cache");
 
       const restoreProbe = plugin.getPlatformPorts().fs.restoreProbe;
+      const selectedPath = path.join(restoreBackupDir, restoreBackupName);
+      const originalProbeIdentity = restoreProbe.lstatIdentity;
+      let replacedBeforeOpen = false;
+      restoreProbe.lstatIdentity = async (filePath) => {
+        const identity = await originalProbeIdentity.call(restoreProbe, filePath);
+        if (!replacedBeforeOpen && path.resolve(resolveRestorePath(filePath)) === path.resolve(selectedPath)) {
+          fs.renameSync(selectedPath, `${selectedPath}.selected`);
+          fs.writeFileSync(selectedPath, JSON.stringify({ version: plugin.cache.CACHE_VERSION, entries: {} }));
+          replacedBeforeOpen = true;
+        }
+        return identity;
+      };
+      try {
+        assert(!await plugin.cache.restoreFromBackup(restoreBackupName), "Desktop restore accepted a different backup between selection and open");
+        assert(replacedBeforeOpen, "The selected backup was not substituted before open");
+        assert.equal(fs.readFileSync(restoreCacheFile, "utf8"), restoredCacheSnapshot, "Pre-open substitution changed the live cache");
+      } finally {
+        restoreProbe.lstatIdentity = originalProbeIdentity;
+        if (replacedBeforeOpen) {
+          fs.renameSync(`${selectedPath}.selected`, selectedPath);
+        }
+      }
+      const selectedIdentity = await restoreProbe.lstatIdentity(plugin.getPlatformPorts().fs.toVaultRelativePath(selectedPath));
+      assert.equal(selectedIdentity.ino, fs.lstatSync(selectedPath, { bigint: true }).ino, "Restore must preserve the full inode number");
       const sourceSubstitutionBackupName = "tinyLocal-cache-backup-2026-05-15T00-00-02-000-deadbeefcafebabe.json";
       const sourceSubstitutionBackupPath = path.join(restoreBackupDir, sourceSubstitutionBackupName);
       fs.writeFileSync(sourceSubstitutionBackupPath, JSON.stringify({
@@ -7379,6 +6689,7 @@ try {
       );
       try {
         assert(!await plugin.cache.restoreFromBackup(sourceSubstitutionBackupName), "Desktop restore accepted a backup path substituted after its handle was opened");
+        assert(sourceSubstitutionInjected, "The opened backup was not substituted");
       } finally {
         restoreProbe.copyViaHandle = originalCopyViaHandleForSubstitution;
       }
@@ -7456,7 +6767,7 @@ try {
   } finally {
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(restoreTemp, { recursive: true, force: true });
+    removeTestDirectory(restoreTemp);
   }
 
   const normalizedFutureCache = plugin.cache.normalizeCacheData({
@@ -7561,7 +6872,7 @@ try {
     }
   }
 
-  const backupSuffixTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-backup-suffix-"));
+  const backupSuffixTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-backup-suffix-"));
   try {
     setCacheTestFile(path.join(backupSuffixTemp, "tinyLocal-cache.json"));
     fs.writeFileSync(resolveCacheTestPath(plugin.cache.cacheFile), JSON.stringify(plugin.cache.getEmptyCacheData(), null, 2));
@@ -7575,63 +6886,63 @@ try {
     );
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(backupSuffixTemp, { recursive: true, force: true });
+    removeTestDirectory(backupSuffixTemp);
   }
 
-  const cleanupBackupsTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-"));
+  const cleanupBackupsTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-"));
   try {
     setCacheTestFile(path.join(cleanupBackupsTemp, "tinyLocal-cache.json"), cleanupBackupsTemp);
     const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
     for (let index = 0; index < 12; index++) {
-      const backupPath = path.join(cleanupBackupsTemp, `tinyLocal-cache-backup-old-${String(index).padStart(2, "0")}.json`);
+      const backupPath = path.join(cleanupBackupsTemp, `tinyLocal-cache-backup-2020-01-01T10-00-00-0${String(index).padStart(2, "0")}.json`);
       fs.writeFileSync(backupPath, "{}");
       fs.utimesSync(backupPath, oldTime, oldTime);
     }
     await plugin.cache.cleanupOldBackups(plugin.cache.cacheBackupsDir);
     const cleanupBackupsAfterOldRetention = fs.readdirSync(cleanupBackupsTemp);
-    assert(cleanupBackupsAfterOldRetention.filter((name) => name.startsWith("tinyLocal-cache-backup-old-")).length === 10, `Cache backup cleanup did not keep exactly the latest 10 old backups: ${cleanupBackupsAfterOldRetention.join(", ")}`);
-    const retainedSameMtimeBackups = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.startsWith("tinyLocal-cache-backup-old-")).sort();
-    assert(!retainedSameMtimeBackups.includes("tinyLocal-cache-backup-old-00.json"), "Cache backup cleanup kept the oldest same-mtime filename");
-    assert(!retainedSameMtimeBackups.includes("tinyLocal-cache-backup-old-01.json"), "Cache backup cleanup kept the second-oldest same-mtime filename");
-    assert(retainedSameMtimeBackups.includes("tinyLocal-cache-backup-old-11.json"), "Cache backup cleanup did not keep the newest same-mtime filename");
+    assert(cleanupBackupsAfterOldRetention.filter((name) => name.startsWith("tinyLocal-cache-backup-2020-01-01T10-00-00-0")).length === 10, `Cache backup cleanup did not keep exactly the latest 10 old backups: ${cleanupBackupsAfterOldRetention.join(", ")}`);
+    const retainedSameMtimeBackups = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.startsWith("tinyLocal-cache-backup-2020-01-01T10-00-00-0")).sort();
+    assert(!retainedSameMtimeBackups.includes("tinyLocal-cache-backup-2020-01-01T10-00-00-000.json"), "Cache backup cleanup kept the oldest same-mtime filename");
+    assert(!retainedSameMtimeBackups.includes("tinyLocal-cache-backup-2020-01-01T10-00-00-001.json"), "Cache backup cleanup kept the second-oldest same-mtime filename");
+    assert(retainedSameMtimeBackups.includes("tinyLocal-cache-backup-2020-01-01T10-00-00-011.json"), "Cache backup cleanup did not keep the newest same-mtime filename");
     for (let index = 0; index < 12; index++) {
-      fs.writeFileSync(path.join(cleanupBackupsTemp, `tinyLocal-cache-backup-fresh-${String(index).padStart(2, "0")}.json`), "{}");
+      fs.writeFileSync(path.join(cleanupBackupsTemp, `tinyLocal-cache-backup-2020-02-01T10-00-00-0${String(index).padStart(2, "0")}.json`), "{}");
     }
     await plugin.cache.cleanupOldBackups(plugin.cache.cacheBackupsDir);
-    const remainingFresh = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.includes("fresh-"));
+    const remainingFresh = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.startsWith("tinyLocal-cache-backup-2020-02-"));
     assert(remainingFresh.length === 12, "Cache backup cleanup deleted backups younger than the minimum retention window");
     const brokenDir = path.join(cleanupBackupsTemp, "broken");
     fs.mkdirSync(brokenDir, { recursive: true });
     for (let index = 0; index < 12; index++) {
-      const brokenPath = path.join(brokenDir, `tinyLocal-cache.broken-old-${String(index).padStart(2, "0")}.json`);
+      const brokenPath = path.join(brokenDir, `tinyLocal-cache.broken-2020-01-01T10-00-00-000Z-${String(index).padStart(3, "0")}.json`);
       fs.writeFileSync(brokenPath, "{}");
       fs.utimesSync(brokenPath, oldTime, oldTime);
     }
-    const freshBrokenPath = path.join(brokenDir, "tinyLocal-cache.broken-fresh.json");
+    const freshBrokenPath = path.join(brokenDir, "tinyLocal-cache.broken-2020-02-01T10-00-00-000Z-deadbeef.json");
     fs.writeFileSync(freshBrokenPath, "{}");
     await plugin.cache.cleanupOldBackups(plugin.cache.cacheBackupsDir);
     const remainingBroken = fs.readdirSync(brokenDir).filter((name) => name.startsWith("tinyLocal-cache.broken-"));
-    const remainingOldBroken = remainingBroken.filter((name) => name.includes("old-"));
+    const remainingOldBroken = remainingBroken.filter((name) => name.includes("broken-2020-01-"));
     assert(remainingBroken.length === 10, "Broken cache cleanup did not keep the retained set size at 10");
     assert(remainingOldBroken.length === 9, "Broken cache cleanup did not retain the expected old broken copies alongside a fresh copy");
-    assert(remainingBroken.includes("tinyLocal-cache.broken-fresh.json"), "Broken cache cleanup deleted a fresh broken copy");
+    assert(remainingBroken.includes("tinyLocal-cache.broken-2020-02-01T10-00-00-000Z-deadbeef.json"), "Broken cache cleanup deleted a fresh broken copy");
     for (let index = 0; index < 12; index++) {
-      const rootBrokenPath = path.join(cleanupBackupsTemp, `tinyLocal-cache.broken-root-old-${String(index).padStart(2, "0")}.json`);
+      const rootBrokenPath = path.join(cleanupBackupsTemp, `tinyLocal-cache.broken-2020-01-01T10-00-00-${String(index).padStart(3, "0")}Z.json`);
       fs.writeFileSync(rootBrokenPath, "{}");
       fs.utimesSync(rootBrokenPath, oldTime, oldTime);
     }
-    const freshRootBrokenPath = path.join(cleanupBackupsTemp, "tinyLocal-cache.broken-root-fresh.json");
+    const freshRootBrokenPath = path.join(cleanupBackupsTemp, "tinyLocal-cache.broken-2020-02-01T10-00-00-000Z.json");
     fs.writeFileSync(freshRootBrokenPath, "{}");
     await plugin.cache.cleanupOldBackups(plugin.cache.cacheBackupsDir);
-    const remainingRootBroken = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.startsWith("tinyLocal-cache.broken-root-"));
+    const remainingRootBroken = fs.readdirSync(cleanupBackupsTemp).filter((name) => name.startsWith("tinyLocal-cache.broken-"));
     assert(remainingRootBroken.length === 10, "Root-level broken cache cleanup did not keep the retained set size at 10");
-    assert(remainingRootBroken.includes("tinyLocal-cache.broken-root-fresh.json"), "Root-level broken cache cleanup deleted a fresh broken copy");
+    assert(remainingRootBroken.includes("tinyLocal-cache.broken-2020-02-01T10-00-00-000Z.json"), "Root-level broken cache cleanup deleted a fresh broken copy");
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(cleanupBackupsTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupBackupsTemp);
   }
 
-  const cleanupLargeBackupsTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-large-"));
+  const cleanupLargeBackupsTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-large-"));
   try {
     setCacheTestFile(path.join(cleanupLargeBackupsTemp, "tinyLocal-cache.json"), cleanupLargeBackupsTemp);
     const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
@@ -7650,10 +6961,10 @@ try {
     assert(remainingLargeBackups[9] === "tinyLocal-cache-backup-large-1004.json", `Cache retained-file cleanup retained wrong upper bound: ${remainingLargeBackups[9]}`);
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(cleanupLargeBackupsTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupLargeBackupsTemp);
   }
 
-  const cleanupFreshCapTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-fresh-cap-"));
+  const cleanupFreshCapTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-fresh-cap-"));
   try {
     setCacheTestFile(path.join(cleanupFreshCapTemp, "tinyLocal-cache.json"), cleanupFreshCapTemp);
     for (let index = 0; index < 60; index++) {
@@ -7664,10 +6975,10 @@ try {
     assert(remainingFreshCapBackups.length === 50, `Cache backup hard cap retained ${remainingFreshCapBackups.length} fresh files instead of 50`);
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(cleanupFreshCapTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupFreshCapTemp);
   }
 
-  const cleanupConcurrencyTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-concurrency-"));
+  const cleanupConcurrencyTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-concurrency-"));
   const originalUnlinkForCleanupConcurrency = fs.promises.unlink;
   try {
     setCacheTestFile(path.join(cleanupConcurrencyTemp, "tinyLocal-cache.json"), cleanupConcurrencyTemp);
@@ -7691,10 +7002,10 @@ try {
   } finally {
     fs.promises.unlink = originalUnlinkForCleanupConcurrency;
     restoreCacheTestPaths();
-    fs.rmSync(cleanupConcurrencyTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupConcurrencyTemp);
   }
 
-  const cleanupReplacementRaceTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-replacement-"));
+  const cleanupReplacementRaceTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-cleanup-replacement-"));
   try {
     setCacheTestFile(path.join(cleanupReplacementRaceTemp, "tinyLocal-cache.json"), cleanupReplacementRaceTemp);
     const oldTime = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000);
@@ -7722,10 +7033,10 @@ try {
     assert(fs.existsSync(replacementRacePath) && fs.readFileSync(replacementRacePath, "utf8") === "sync-replacement-after-selection", "Cache retention deleted a same-path replacement published after selection and hashing");
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(cleanupReplacementRaceTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupReplacementRaceTemp);
   }
 
-  const cleanupFinalBoundaryTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cleanup-final-boundary-"));
+  const cleanupFinalBoundaryTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cleanup-final-boundary-"));
   try {
     setCacheTestFile(path.join(cleanupFinalBoundaryTemp, "tinyLocal-cache.json"), cleanupFinalBoundaryTemp);
     const cleanupFsPort = plugin.getPlatformPorts().fs;
@@ -7862,10 +7173,10 @@ try {
     assert(fs.readFileSync(path.join(cleanupFinalBoundaryTemp, lifecycleTargetPath)).equals(lifecycleTargetBytes), "Desktop final lifecycle fence failed to preserve the old target");
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(cleanupFinalBoundaryTemp, { recursive: true, force: true });
+    removeTestDirectory(cleanupFinalBoundaryTemp);
   }
 
-  const orphanTempCleanupDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-temp-orphans-"));
+  const orphanTempCleanupDir = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-temp-orphans-"));
   try {
     setCacheTestFile(path.join(orphanTempCleanupDir, "tinyLocal-cache.json"));
     const orphanTempFile = path.join(orphanTempCleanupDir, `.tinyLocal-cache.json.tinylocal-${Date.now() - 6 * 60 * 1000}-${"a".repeat(32)}.tmp`);
@@ -7889,10 +7200,10 @@ try {
     assert(fs.existsSync(unrelatedTempFile), "cleanupOrphanedTempFiles() removed an unrelated temp file");
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(orphanTempCleanupDir, { recursive: true, force: true });
+    removeTestDirectory(orphanTempCleanupDir);
   }
 
-  const liveTempCleanupDir = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-temp-live-owner-"));
+  const liveTempCleanupDir = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-temp-live-owner-"));
   const originalCachePortWriteText = plugin.getPlatformPorts().fs.writeText;
   let releaseLiveTempWrite = null;
   try {
@@ -7944,10 +7255,10 @@ try {
     releaseLiveTempWrite?.();
     plugin.getPlatformPorts().fs.writeText = originalCachePortWriteText;
     restoreCacheTestPaths();
-    fs.rmSync(liveTempCleanupDir, { recursive: true, force: true });
+    removeTestDirectory(liveTempCleanupDir);
   }
 
-  const debounceCacheTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-debounce-"));
+  const debounceCacheTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-debounce-"));
   const originalDebounceWriteCacheFileAtomic = plugin.cache.writeCacheFileAtomic;
   const originalSaveCacheDelayMs = plugin.cache.saveCacheDelayMs;
   try {
@@ -7982,10 +7293,10 @@ try {
     plugin.cache.saveCacheDelayMs = originalSaveCacheDelayMs;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(debounceCacheTemp, { recursive: true, force: true });
+    removeTestDirectory(debounceCacheTemp);
   }
 
-  const unloadFlushTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-unload-flush-"));
+  const unloadFlushTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-unload-flush-"));
   const originalCompressorDestroyForUnloadFlush = plugin.compressor.destroy;
   try {
     setCacheTestFile(path.join(unloadFlushTemp, "tinyLocal-cache.json"));
@@ -8022,7 +7333,7 @@ try {
     await plugin.cache.flushPendingCacheSave?.();
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(unloadFlushTemp, { recursive: true, force: true });
+    removeTestDirectory(unloadFlushTemp);
   }
 
   const lockedWritesOriginalSaveCache = plugin.cache.saveCache;
@@ -8064,7 +7375,7 @@ try {
     plugin.cache.cacheData = originalCacheData;
   }
 
-  const unloadHungWriteTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-unload-hung-write-"));
+  const unloadHungWriteTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-unload-hung-write-"));
   try {
     setCacheTestFile(path.join(unloadHungWriteTemp, "tinyLocal-cache.json"));
     plugin.cache.cacheData = plugin.cache.getEmptyCacheData();
@@ -8081,10 +7392,10 @@ try {
     plugin.cache.activeWritePromise = null;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(unloadHungWriteTemp, { recursive: true, force: true });
+    removeTestDirectory(unloadHungWriteTemp);
   }
 
-  const unloadLateWriteTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-unload-late-write-"));
+  const unloadLateWriteTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-unload-late-write-"));
   const originalWriteCacheFileAtomicForLateWrite = plugin.cache.writeCacheFileAtomic;
   let releaseStaleWrite = null;
   try {
@@ -8130,10 +7441,10 @@ try {
     plugin.cache.writeCacheFileAtomic = originalWriteCacheFileAtomicForLateWrite;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(unloadLateWriteTemp, { recursive: true, force: true });
+    removeTestDirectory(unloadLateWriteTemp);
   }
 
-  const unloadReplayTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-unload-replay-"));
+  const unloadReplayTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-unload-replay-"));
   const originalGetInFlightReplacementRevisions = plugin.getPlatformPorts().fs.getInFlightReplacementRevisions;
   try {
     setCacheTestFile(path.join(unloadReplayTemp, "tinyLocal-cache.json"));
@@ -8170,10 +7481,10 @@ try {
     plugin.getPlatformPorts().fs.getInFlightReplacementRevisions = originalGetInFlightReplacementRevisions;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(unloadReplayTemp, { recursive: true, force: true });
+    removeTestDirectory(unloadReplayTemp);
   }
 
-  const clearRaceTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-clear-race-"));
+  const clearRaceTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-clear-race-"));
   try {
     setCacheTestFile(path.join(clearRaceTemp, "tinyLocal-cache.json"));
     plugin.cache.cacheData = plugin.cache.getEmptyCacheData();
@@ -8203,10 +7514,10 @@ try {
     await plugin.cache.flushPendingCacheSave?.();
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(clearRaceTemp, { recursive: true, force: true });
+    removeTestDirectory(clearRaceTemp);
   }
 
-  const restoreRaceTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-restore-race-"));
+  const restoreRaceTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-restore-race-"));
   const originalSetSaveCacheTimeout = plugin.cache.setSaveCacheTimeout;
   const originalClearSaveCacheTimeout = plugin.cache.clearSaveCacheTimeout;
   try {
@@ -8266,10 +7577,10 @@ try {
     plugin.cache.cancelPendingSave?.();
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(restoreRaceTemp, { recursive: true, force: true });
+    removeTestDirectory(restoreRaceTemp);
   }
 
-  const restoreTraversalTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-restore-traversal-"));
+  const restoreTraversalTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-restore-traversal-"));
   try {
     setCacheTestFile(path.join(restoreTraversalTemp, "tinyLocal-cache.json"));
     fs.mkdirSync(path.join(restoreTraversalTemp, "cache-backups"), { recursive: true });
@@ -8280,10 +7591,10 @@ try {
   } finally {
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(restoreTraversalTemp, { recursive: true, force: true });
+    removeTestDirectory(restoreTraversalTemp);
   }
 
-  const restoreRealpathTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-restore-realpath-"));
+  const restoreRealpathTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-restore-realpath-"));
   const originalRestoreRealpath = fs.promises.realpath;
   const originalConsoleErrorForRestoreRealpath = console.error;
   try {
@@ -8318,10 +7629,10 @@ try {
     fs.promises.realpath = originalRestoreRealpath;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(restoreRealpathTemp, { recursive: true, force: true });
+    removeTestDirectory(restoreRealpathTemp);
   }
 
-  const restoreSymlinkTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-restore-symlink-"));
+  const restoreSymlinkTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-restore-symlink-"));
   const originalLstatForRestoreSymlink = fs.promises.lstat;
   const originalConsoleErrorForRestoreSymlink = console.error;
   try {
@@ -8341,8 +7652,8 @@ try {
       }
     }));
     console.error = () => {};
-    fs.promises.lstat = async (target) => {
-      const stats = await originalLstatForRestoreSymlink.call(fs.promises, target);
+    fs.promises.lstat = async (target, options) => {
+      const stats = await originalLstatForRestoreSymlink.call(fs.promises, target, options);
       if (path.resolve(String(target)) === path.resolve(restoreSymlinkBackupPath)) {
         return {
           ...stats,
@@ -8361,10 +7672,10 @@ try {
     fs.promises.lstat = originalLstatForRestoreSymlink;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(restoreSymlinkTemp, { recursive: true, force: true });
+    removeTestDirectory(restoreSymlinkTemp);
   }
 
-  const writeSerializeTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-write-serialize-"));
+  const writeSerializeTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-write-serialize-"));
   const originalSetSaveCacheTimeoutForSerialize = plugin.cache.setSaveCacheTimeout;
   const originalClearSaveCacheTimeoutForSerialize = plugin.cache.clearSaveCacheTimeout;
   let releaseFirstWrite = null;
@@ -8431,10 +7742,10 @@ try {
     plugin.cache.saveCacheDelayMs = originalSaveCacheDelayMs;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(writeSerializeTemp, { recursive: true, force: true });
+    removeTestDirectory(writeSerializeTemp);
   }
 
-  const queueContentionTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-queue-contention-"));
+  const queueContentionTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-queue-contention-"));
   const originalConsoleErrorForQueue = console.error;
   try {
     setCacheTestFile(path.join(queueContentionTemp, "tinyLocal-cache.json"));
@@ -8475,10 +7786,10 @@ try {
     plugin.cache.saveCacheDelayMs = originalSaveCacheDelayMs;
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(queueContentionTemp, { recursive: true, force: true });
+    removeTestDirectory(queueContentionTemp);
   }
 
-  const renameRetryTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-rename-retry-"));
+  const renameRetryTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-rename-retry-"));
   try {
     const retryCacheFile = path.join(renameRetryTemp, "tinyLocal-cache.json");
     setCacheTestFile(retryCacheFile);
@@ -8514,10 +7825,10 @@ try {
   } finally {
     restoreCacheTestPaths();
     plugin.cache.cacheData = originalCacheData;
-    fs.rmSync(renameRetryTemp, { recursive: true, force: true });
+    removeTestDirectory(renameRetryTemp);
   }
 
-  const multiInstanceCacheTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-multi-instance-"));
+  const multiInstanceCacheTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-multi-instance-"));
   try {
     const CacheClass = plugin.cache.constructor;
     const cacheFile = path.join(multiInstanceCacheTemp, "tinyLocal-cache.json");
@@ -8667,10 +7978,10 @@ try {
     assert(cacheA.cacheData.entries[durableConflictKey]?.state === "pending_move", "Failed moved transition did not roll local state back to pending_move");
   } finally {
     restoreCacheTestPaths();
-    fs.rmSync(multiInstanceCacheTemp, { recursive: true, force: true });
+    removeTestDirectory(multiInstanceCacheTemp);
   }
 
-  const leaseBoundaryTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-lease-boundaries-"));
+  const leaseBoundaryTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-lease-boundaries-"));
   const originalLeaseBoundaryBasePath = plugin.app.vault.adapter.basePath;
   const originalLeaseBoundaryAbsolutePath = plugin.app.vault.adapter.path.absolute;
   try {
@@ -8799,10 +8110,10 @@ try {
   } finally {
     plugin.app.vault.adapter.basePath = originalLeaseBoundaryBasePath;
     plugin.app.vault.adapter.path.absolute = originalLeaseBoundaryAbsolutePath;
-    fs.rmSync(leaseBoundaryTemp, { recursive: true, force: true });
+    removeTestDirectory(leaseBoundaryTemp);
   }
 
-  const leaseOwnerRotationTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-lease-owner-rotation-"));
+  const leaseOwnerRotationTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-lease-owner-rotation-"));
   const deviceOwnerStorageKey = "local-image-compress:desktop-device-owner-v1";
   const previousDeviceOwner = mockLocalStorage.get(deviceOwnerStorageKey);
   try {
@@ -8881,10 +8192,10 @@ try {
     } else {
       mockLocalStorage.set(deviceOwnerStorageKey, previousDeviceOwner);
     }
-    fs.rmSync(leaseOwnerRotationTemp, { recursive: true, force: true });
+    removeTestDirectory(leaseOwnerRotationTemp);
   }
 
-  const isolatedLeaseTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-cache-lease-isolated-realms-"));
+  const isolatedLeaseTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-cache-lease-isolated-realms-"));
   const isolatedDesktopModulePath = compileTsModuleFileForIsolatedTest("platform/desktop.ts");
   const { Worker: NodeWorker } = require("worker_threads");
   const isolatedWorkerSource = [
@@ -8895,7 +8206,7 @@ try {
     'const path = require("path");',
     'const originalLoad = Module._load;',
     'Module._load = function(request, parent, isMain) {',
-    '  if (request === "obsidian") return { Platform: { isWin: process.platform === "win32", isMacOS: process.platform === "darwin", isIosApp: false } };',
+    '  if (request === "obsidian") return { Platform: { isDesktopApp: true, isWin: process.platform === "win32", isMacOS: process.platform === "darwin", isIosApp: false } };',
     '  if (request === "electron") return { shell: { openPath: async () => "" } };',
     '  return originalLoad.call(this, request, parent, isMain);',
     '};',
@@ -8995,7 +8306,7 @@ try {
     assert((await sendIsolatedLeaseCommand(realmC, { type: "releaseSync", id: "realm-c-sync-release" })).value, "Sync successor could not release its isolated-realm lease");
   } finally {
     await Promise.allSettled(isolatedWorkers.map((worker) => worker.terminate()));
-    fs.rmSync(isolatedLeaseTemp, { recursive: true, force: true });
+    removeTestDirectory(isolatedLeaseTemp);
     fs.rmSync(isolatedDesktopModulePath, { force: true });
   }
 
@@ -9084,15 +8395,18 @@ try {
     const parallelSavingsFiles = Array.from({ length: 12 }, (_, index) => createMockFile(`Images/parallel-size-${index}.jpg`, 400 + index, 500 + index));
     plugin.cache.cacheData.entries = {};
     for (const file of parallelSavingsFiles) {
-      plugin.cache.cacheData.entries[plugin.cache.buildCacheKey(file.path, MOCK_MD5, file.stat.mtime)] = {
-        path: file.path,
-        md5: MOCK_MD5,
-        mtime: file.stat.mtime,
-        timestamp: 1,
-        state: "moved",
-        originalSize: 1000,
-        processedMtime: file.stat.mtime,
-        processedSize: file.stat.size
+      plugin.cache.cacheData.entries = {
+        ...plugin.cache.cacheData.entries,
+        [plugin.cache.buildCacheKey(file.path, MOCK_MD5, file.stat.mtime)]: {
+          path: file.path,
+          md5: MOCK_MD5,
+          mtime: file.stat.mtime,
+          timestamp: 1,
+          state: "moved",
+          originalSize: 1000,
+          processedMtime: file.stat.mtime,
+          processedSize: file.stat.size
+        }
       };
     }
     let savingsPathMapBuilds = 0;
@@ -9133,41 +8447,61 @@ try {
   plugin.cache.cacheData.entries = {};
   plugin.cache.saveCache = async () => true;
   plugin.cache.createBackup = () => {};
-  await setMockFiles(plugin, [createMockFile("Images/a.png", 100000, 1)]);
-  plugin.compressor.compress = async () => ({
-    success: false,
-    error: "pngquant exited with code 99",
-    skipReason: "pngquant_quality_failed"
+  await withSmokeVault(plugin, "png-skip", async (dir) => {
+    const file = path.join(dir, "Images", "a.png");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, Buffer.alloc(100000, 65));
+    const readBinary = plugin.app.vault.readBinary;
+    const compress = plugin.compressor.compress;
+    try {
+      plugin.app.vault.readBinary = async (target) => {
+        assert.equal(target.path, "Images/a.png");
+        return toArrayBuffer(fs.readFileSync(file));
+      };
+      await setMockFiles(plugin, [createMockFile("Images/a.png", 100000, 1)]);
+      plugin.compressor.compress = async () => ({
+        success: false,
+        error: "pngquant exited with code 99",
+        skipReason: "pngquant_quality_failed"
+      });
+      await plugin.compressFile(plugin.app.vault.getAbstractFileByPath("Images/a.png"));
+      const skippedEntry = Object.values(plugin.cache.cacheData.entries).find((entry) => entry.path === "Images/a.png" && entry.state === "skipped");
+      assert(skippedEntry && !Object.prototype.hasOwnProperty.call(skippedEntry, "skipped"), "PNG quality failure was not written as a canonical skipped cache entry");
+      assert(skippedEntry.skipReason === "pngquant_quality_failed", `Unexpected PNG skip reason: ${skippedEntry && skippedEntry.skipReason}`);
+      assert(skippedEntry.compressionSettingsKey === "png:65-80", `PNG skip entry did not record quality settings: ${skippedEntry.compressionSettingsKey}`);
+      const tooLargeSettingsKey = plugin.getCompressionSettingsKey({ extension: "png" }, "too_large");
+      assert(tooLargeSettingsKey === "png:limits:100:100:too_large", `too_large skip entry did not record size/pixel limits: ${tooLargeSettingsKey}`);
+      assert(plugin.cache.isSettingsSensitiveSkipReason("too_large") === true, "too_large skipped entries are not settings-sensitive");
+      const desktopCacheFile = plugin.app.vault.getAbstractFileByPath("Images/a.png");
+      assert(await plugin.cache.isFileAlreadyProcessed(desktopCacheFile), "The current PNG skip lost its content identity");
+      const crossDeviceFile = Object.assign(new ObsidianMock.TFile(), createMockFile("Images/cross-device.png", 30 * 1024 * 1024, 2));
+      await setMockFiles(plugin, [desktopCacheFile, crossDeviceFile]);
+      const mobileTooLargeKey = plugin.cache.buildCacheKey(crossDeviceFile.path, "", crossDeviceFile.stat.mtime);
+      plugin.cache.cacheData.entries = {
+        ...plugin.cache.cacheData.entries,
+        [mobileTooLargeKey]: {
+          path: crossDeviceFile.path,
+          md5: "",
+          mtime: crossDeviceFile.stat.mtime,
+          timestamp: 2,
+          lastAccessMs: 2,
+          originalSize: crossDeviceFile.stat.size,
+          sourceMtime: crossDeviceFile.stat.mtime,
+          sourceSize: crossDeviceFile.stat.size,
+          state: "skipped",
+          stateUpdatedAt: 2,
+          skipReason: "too_large",
+          compressionSettingsKey: "png:limits:25:50:too_large"
+        }
+      };
+      assert(await plugin.cache.isFileAlreadyProcessed(crossDeviceFile) === false, "Desktop treated a mobile too_large cache entry as fresh");
+      assert(plugin.getCompressionSettingsKey({ extension: "webp" }, "future_skip_reason") === "webp:future_skip_reason", "Future skip reasons still get a null compression settings key");
+      assert(Object.keys(plugin.cache.cacheData.entries).some((key) => key.startsWith("v2:")), "Skipped cache entry was not written with a v2 key");
+    } finally {
+      plugin.app.vault.readBinary = readBinary;
+      plugin.compressor.compress = compress;
+    }
   });
-  await plugin.compressFile(plugin.app.vault.getAbstractFileByPath("Images/a.png"));
-  const skippedEntry = Object.values(plugin.cache.cacheData.entries).find((entry) => entry.path === "Images/a.png" && entry.state === "skipped");
-  assert(skippedEntry && !Object.prototype.hasOwnProperty.call(skippedEntry, "skipped"), "PNG quality failure was not written as a canonical skipped cache entry");
-  assert(skippedEntry.skipReason === "pngquant_quality_failed", `Unexpected PNG skip reason: ${skippedEntry && skippedEntry.skipReason}`);
-  assert(skippedEntry.compressionSettingsKey === "png:65-80", `PNG skip entry did not record quality settings: ${skippedEntry.compressionSettingsKey}`);
-	  const tooLargeSettingsKey = plugin.getCompressionSettingsKey({ extension: "png" }, "too_large");
-	  assert(tooLargeSettingsKey === "png:limits:100:100:too_large", `too_large skip entry did not record size/pixel limits: ${tooLargeSettingsKey}`);
-	  assert(plugin.cache.isSettingsSensitiveSkipReason("too_large") === true, "too_large skipped entries are not settings-sensitive");
-	  const desktopCacheFile = plugin.app.vault.getAbstractFileByPath("Images/a.png");
-	  const crossDeviceFile = Object.assign(new ObsidianMock.TFile(), createMockFile("Images/cross-device.png", 30 * 1024 * 1024, 2));
-	  await setMockFiles(plugin, [desktopCacheFile, crossDeviceFile]);
-	  const mobileTooLargeKey = plugin.cache.buildCacheKey(crossDeviceFile.path, "", crossDeviceFile.stat.mtime);
-	  plugin.cache.cacheData.entries[mobileTooLargeKey] = {
-	    path: crossDeviceFile.path,
-	    md5: "",
-	    mtime: crossDeviceFile.stat.mtime,
-	    timestamp: 2,
-	    lastAccessMs: 2,
-	    originalSize: crossDeviceFile.stat.size,
-	    sourceMtime: crossDeviceFile.stat.mtime,
-	    sourceSize: crossDeviceFile.stat.size,
-	    state: "skipped",
-	    stateUpdatedAt: 2,
-	    skipReason: "too_large",
-	    compressionSettingsKey: "png:limits:25:50:too_large"
-	  };
-	  assert(await plugin.cache.isFileAlreadyProcessed(crossDeviceFile) === false, "Desktop treated a mobile too_large cache entry as fresh");
-	  assert(plugin.getCompressionSettingsKey({ extension: "webp" }, "future_skip_reason") === "webp:future_skip_reason", "Future skip reasons still get a null compression settings key");
-  assert(Object.keys(plugin.cache.cacheData.entries).some((key) => key.startsWith("v2:")), "Skipped cache entry was not written with a v2 key");
 
   const originalNoticeClassForSanitize = ObsidianMock.Notice;
   const originalCompressorCompressForSanitize = plugin.compressor.compress;
@@ -9318,7 +8652,7 @@ try {
 
   const originalWaitForCompressionIdle = plugin.waitForCompressionIdle;
   const originalWithCompressionGuardsForMoveWait = plugin.withCompressionGuards;
-  const moveWaitTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-wait-"));
+  const moveWaitTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-wait-"));
   try {
     let waitForIdleCalls = 0;
     let guardedMoveCalls = 0;
@@ -9342,14 +8676,14 @@ try {
       return true;
     };
     await plugin.moveService.moveCompressedToFiles();
-    assert(waitForIdleCalls === 2 && guardedMoveCalls === 1, "Move did not continue exactly once after compression became idle");
+    assert(waitForIdleCalls === 2 && guardedMoveCalls === 0, "Empty move entered compression guards without any work to commit");
   } finally {
     plugin.waitForCompressionIdle = originalWaitForCompressionIdle;
     plugin.withCompressionGuards = originalWithCompressionGuardsForMoveWait;
     plugin.moveService.moveOperationInProgress = false;
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
-    fs.rmSync(moveWaitTemp, { recursive: true, force: true });
+    removeTestDirectory(moveWaitTemp);
   }
 
   const originalWindowSetTimeoutForIdle = global.window.setTimeout;
@@ -9442,15 +8776,18 @@ try {
     const oldPath = "Images/old-name.png";
     const newPath = "Images/new-name.png";
     const oldKey = plugin.cache.buildCacheKey(oldPath, MOCK_MD5, 777);
-    plugin.cache.cacheData.entries[oldKey] = {
-      path: oldPath,
-      md5: MOCK_MD5,
-      mtime: 777,
-      sourceMtime: 777,
-      sourceSize: 1000,
-      timestamp: 1,
-      state: "pending_move",
-      outputPath: "Compressed/Images/old-name.png"
+    plugin.cache.cacheData.entries = {
+      ...plugin.cache.cacheData.entries,
+      [oldKey]: {
+        path: oldPath,
+        md5: MOCK_MD5,
+        mtime: 777,
+        sourceMtime: 777,
+        sourceSize: 1000,
+        timestamp: 1,
+        state: "pending_move",
+        outputPath: "Compressed/Images/old-name.png"
+      }
     };
     await plugin.cache.renameCacheEntries(oldPath, newPath);
     assert(plugin.cache.getEntriesForPath(oldPath).length === 0, "renameCacheEntries() left old path entries behind");
@@ -9686,7 +9023,7 @@ try {
   counts = await plugin.getImageCompressionCounts();
   assert(counts.uncompressedImages === 1, "Conflicting legacy moved flag overrode canonical skipped state");
 
-  const pendingTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-pending-"));
+  const pendingTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-pending-"));
   const originalSetSaveCacheTimeoutForPending = plugin.cache.setSaveCacheTimeout;
   const originalClearSaveCacheTimeoutForPending = plugin.cache.clearSaveCacheTimeout;
   const originalSaveCacheForPending = plugin.cache.saveCache;
@@ -10064,7 +9401,7 @@ try {
     plugin.cache.clearSaveCacheTimeout = originalClearSaveCacheTimeoutForPending;
     plugin.cache.saveCache = originalSaveCacheForPending;
     plugin.cache.acceptingWrites = originalAcceptingWritesForPending;
-    fs.rmSync(pendingTemp, { recursive: true, force: true });
+    removeTestDirectory(pendingTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
@@ -10101,7 +9438,7 @@ try {
     plugin.app.vault.getAbstractFileByPath = originalGetAbstractFileByPathForFolder;
   }
 
-  const moveLookupTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-lookup-"));
+  const moveLookupTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-lookup-"));
   const originalSetSaveCacheTimeoutForMoveLookup = plugin.cache.setSaveCacheTimeout;
   const originalClearSaveCacheTimeoutForMoveLookup = plugin.cache.clearSaveCacheTimeout;
   try {
@@ -10669,10 +10006,10 @@ try {
     plugin.cache.setSaveCacheTimeout = originalSetSaveCacheTimeoutForMoveLookup;
     plugin.cache.clearSaveCacheTimeout = originalClearSaveCacheTimeoutForMoveLookup;
     restoreCacheTestPaths();
-    fs.rmSync(moveLookupTemp, { recursive: true, force: true });
+    removeTestDirectory(moveLookupTemp);
   }
 
-  const moveFailTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-fail-"));
+  const moveFailTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-fail-"));
   try {
     const originalPath = path.join(moveFailTemp, "Images", "move-fail.jpg");
     const compressedPath = path.join(moveFailTemp, "Compressed", "Images", "move-fail.jpg");
@@ -10723,12 +10060,12 @@ try {
       "Failed staged replace retained bytes other than the verified compressed revision"
     );
   } finally {
-    fs.rmSync(moveFailTemp, { recursive: true, force: true });
+    removeTestDirectory(moveFailTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const moveCleanupFailTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-cleanup-fail-"));
+  const moveCleanupFailTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-cleanup-fail-"));
   try {
     const originalPath = path.join(moveCleanupFailTemp, "Images", "cleanup-fail.jpg");
     const compressedPath = path.join(moveCleanupFailTemp, "Compressed", "Images", "cleanup-fail.jpg");
@@ -10782,12 +10119,12 @@ try {
       "Compressed cleanup failure did not retain its durable recovery journal"
     );
   } finally {
-    fs.rmSync(moveCleanupFailTemp, { recursive: true, force: true });
+    removeTestDirectory(moveCleanupFailTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const moveCleanupReplacementTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-cleanup-replacement-"));
+  const moveCleanupReplacementTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-cleanup-replacement-"));
   try {
     const originalPath = path.join(moveCleanupReplacementTemp, "Images", "cleanup-replacement.jpg");
     const compressedPath = path.join(moveCleanupReplacementTemp, "Compressed", "Images", "cleanup-replacement.jpg");
@@ -10820,12 +10157,12 @@ try {
     assert(markMovedCalls === 1 && fs.statSync(originalPath).size === 50, "Move cleanup replacement test did not reach the post-replacement cache boundary");
     assert(fs.readFileSync(compressedPath).equals(replacementBytes), "Move cleanup deleted a newer same-path compressed output written during the cache await");
   } finally {
-    fs.rmSync(moveCleanupReplacementTemp, { recursive: true, force: true });
+    removeTestDirectory(moveCleanupReplacementTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const moveCacheCommitFailureTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-cache-commit-"));
+  const moveCacheCommitFailureTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-cache-commit-"));
   try {
     plugin.app.vault.adapter.basePath = moveCacheCommitFailureTemp;
     plugin.app.vault.adapter.path.absolute = moveCacheCommitFailureTemp;
@@ -11006,7 +10343,7 @@ try {
         throw new Error("post-reconciliation status failure");
       };
       try {
-        await withRealGlobalTimers(() => plugin.moveService.moveCompressedToFiles());
+        await withRealGlobalTimers(() => plugin.moveService.moveCompressedToFiles("automatic"));
       } finally {
         retryFsPort.replaceFile = originalRetryReplaceFile;
         reloadedCache.compaction.compactPath = originalReloadedPointCompaction;
@@ -11071,12 +10408,12 @@ try {
     assert(unloadReplacementLanded && fs.readFileSync(unloadOriginalPath).equals(unloadOutputBytes), "Unload-after-replacement test did not reach and preserve the landed replacement");
     assert(fs.existsSync(unloadOutputPath), "Unload after landed replacement deleted the reconciliation output");
   } finally {
-    fs.rmSync(moveCacheCommitFailureTemp, { recursive: true, force: true });
+    removeTestDirectory(moveCacheCommitFailureTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const moveExternalEditTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-external-edit-"));
+  const moveExternalEditTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-external-edit-"));
   try {
     const originalPath = path.join(moveExternalEditTemp, "Images", "external-edit.jpg");
     const compressedPath = path.join(moveExternalEditTemp, "Compressed", "Images", "external-edit.jpg");
@@ -11124,12 +10461,12 @@ try {
 	    assert(fs.existsSync(compressedPath), "External edit during move removed compressed output");
 	    assert(fs.readFileSync(originalPath).equals(concurrentContent), "External edit after replace was overwritten by rollback");
   } finally {
-    fs.rmSync(moveExternalEditTemp, { recursive: true, force: true });
+    removeTestDirectory(moveExternalEditTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const moveBeforeCaptureTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-move-before-capture-"));
+  const moveBeforeCaptureTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-move-before-capture-"));
   try {
     const originalPath = path.join(moveBeforeCaptureTemp, "Images", "before-capture.jpg");
     const compressedPath = path.join(moveBeforeCaptureTemp, "Compressed", "Images", "before-capture.jpg");
@@ -11170,12 +10507,12 @@ try {
     assert(fs.readFileSync(originalPath).equals(concurrentContent), "Concurrent edit immediately before target capture was deleted");
     assert(fs.existsSync(compressedPath), "Rejected conditional replacement deleted compressed output");
   } finally {
-    fs.rmSync(moveBeforeCaptureTemp, { recursive: true, force: true });
+    removeTestDirectory(moveBeforeCaptureTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const orphanMoveTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-orphan-move-"));
+  const orphanMoveTemp = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-orphan-move-"));
   try {
     const toOrphanMovePath = (filePath) => path.relative(orphanMoveTemp, filePath).replace(/\\/g, "/");
     const originalPath = path.join(orphanMoveTemp, "Images", "orphan.jpg");
@@ -11314,1649 +10651,18 @@ try {
     assert(fs.readFileSync(path.join(orphanMoveTemp, retainedOrphanOutputs[0])).equals(sharedContent), "Orphan cleanup quarantine changed the output bytes");
     assert(plugin.cache.getEntriesForPath("Images/unlink-fail.jpg").some(([, entry]) => entry.state === "skipped_identical"), "Orphan unlink failure did not preserve the processed cache state before non-fatal cleanup");
   } finally {
-    fs.rmSync(orphanMoveTemp, { recursive: true, force: true });
+    removeTestDirectory(orphanMoveTemp);
     plugin.app.vault.adapter.basePath = root;
     plugin.app.vault.adapter.path.absolute = root;
   }
 
-  const backupFailureMoveTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-backup-failure-"));
-  try {
-    const okOriginal = path.join(backupFailureMoveTemp, "Images", "ok.jpg");
-    const failOriginal = path.join(backupFailureMoveTemp, "Images", "fail.jpg");
-    const okCompressed = path.join(backupFailureMoveTemp, "Compressed", "Images", "ok.jpg");
-    const failCompressed = path.join(backupFailureMoveTemp, "Compressed", "Images", "fail.jpg");
-    for (const filePath of [okOriginal, failOriginal, okCompressed, failCompressed]) {
-      fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    }
-    fs.writeFileSync(okOriginal, Buffer.alloc(100));
-    fs.writeFileSync(failOriginal, Buffer.alloc(100));
-    fs.writeFileSync(okCompressed, Buffer.alloc(50));
-    fs.writeFileSync(failCompressed, Buffer.alloc(50));
-    plugin.app.vault.adapter.basePath = backupFailureMoveTemp;
-    plugin.app.vault.adapter.path.absolute = backupFailureMoveTemp;
-    plugin.settings.outputFolder = "Compressed";
-    await setMockFiles(plugin, [
-      Object.assign(new ObsidianMock.TFile(), createMockFile("Images/ok.jpg", 100, 1)),
-      Object.assign(new ObsidianMock.TFile(), createMockFile("Images/fail.jpg", 100, 1))
-    ]);
-    plugin.cache.cacheData.entries = {};
-    seedPendingMoveArtifact(plugin, "Images/ok.jpg", "Compressed/Images/ok.jpg", okOriginal, okCompressed);
-    seedPendingMoveArtifact(plugin, "Images/fail.jpg", "Compressed/Images/fail.jpg", failOriginal, failCompressed);
-    const originalCopyFile = fs.promises.copyFile;
-	    const originalConsoleError = console.error;
-	    const backupFailureErrors = [];
-	    let delayedSiblingCopyFinished = false;
-    try {
-      console.error = (...args) => {
-        backupFailureErrors.push(args.map((value) => value instanceof Error ? value.message : String(value)).join(" "));
-      };
-      fs.promises.copyFile = async (sourcePath, destPath) => {
-        if (
-          sourcePath === failOriginal
-          && String(destPath).includes(path.join(".local-image-compress", "backups", "originals"))
-	        ) {
-	          fs.mkdirSync(path.dirname(destPath), { recursive: true });
-	          fs.writeFileSync(destPath, "pre-existing-backup");
-	          const error = new Error("simulated pre-existing backup collision");
-	          error.code = "EEXIST";
-	          throw error;
-	        }
-	        if (sourcePath === failCompressed && String(destPath).includes(path.join(".local-image-compress", "backups", "originals"))) {
-	          await new Promise((resolve) => originalGlobals.setTimeout(resolve, 50));
-	          await originalCopyFile.call(fs.promises, sourcePath, destPath);
-	          delayedSiblingCopyFinished = true;
-	          return;
-	        }
-	        return await originalCopyFile.call(fs.promises, sourcePath, destPath);
-      };
-      await withRealGlobalTimers(() => plugin.moveService.moveCompressedToFiles());
-    } finally {
-      fs.promises.copyFile = originalCopyFile;
-      console.error = originalConsoleError;
-    }
-    assert(fs.statSync(okOriginal).size === 50, `Move flow did not move the file with a complete backup: ${backupFailureErrors.join(" | ")}`);
-    assert(fs.statSync(failOriginal).size === 100, "Move flow replaced a file whose backup failed");
-    assert(!fs.existsSync(okCompressed), "Move flow did not remove moved compressed output");
-	    assert(fs.existsSync(failCompressed), "Move flow removed compressed output for a file whose backup failed");
-	    assert(delayedSiblingCopyFinished, "Backup failure path did not await the delayed sibling copy before cleanup");
-	    const failedBackupRoot = path.join(backupFailureMoveTemp, ".local-image-compress", "backups", "originals");
-	    const failedBackupFiles = fs.existsSync(failedBackupRoot)
-	      ? fs.readdirSync(failedBackupRoot, { recursive: true }).map(String).filter((filePath) => filePath.endsWith("fail.jpg"))
-	      : [];
-	    assert(failedBackupFiles.length === 1, `Failed backup cleanup did not preserve exactly the pre-existing collision: ${failedBackupFiles.join(", ")}`);
-	    assert(fs.readFileSync(path.join(failedBackupRoot, failedBackupFiles[0]), "utf8") === "pre-existing-backup", "Failed backup cleanup removed or changed a pre-existing collision");
-  } finally {
-    fs.rmSync(backupFailureMoveTemp, { recursive: true, force: true });
-    plugin.app.vault.adapter.basePath = root;
-    plugin.app.vault.adapter.path.absolute = root;
-  }
+  await runMoveBackupChecks({ plugin, ObsidianMock, createMockFile, setMockFiles, seedPendingMoveArtifact, withSmokeVault, withRealGlobalTimers, originalGlobals });
 
-  const backupTemp = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-smoke-"));
-  try {
-    const originalPath = path.join(backupTemp, "Images", "move-original.jpg");
-    const compressedPath = path.join(backupTemp, "Compressed", "Images", "move-original.jpg");
-    fs.mkdirSync(path.dirname(originalPath), { recursive: true });
-    fs.mkdirSync(path.dirname(compressedPath), { recursive: true });
-    fs.writeFileSync(originalPath, Buffer.alloc(100));
-    fs.writeFileSync(compressedPath, Buffer.alloc(50));
-    plugin.app.vault.adapter.basePath = backupTemp;
-    plugin.app.vault.adapter.path.absolute = backupTemp;
-    seedPendingMoveArtifact(plugin, "Images/move-original.jpg", "Compressed/Images/move-original.jpg", originalPath, compressedPath);
-    plugin.settings.autoBackupsRetentionEnabled = false;
-    const originalApplyBackupsRetention = plugin.moveService.applyBackupsRetention;
-    let retentionCalls = 0;
-    plugin.moveService.applyBackupsRetention = async () => {
-      retentionCalls += 1;
-    };
-    await plugin.moveService.createBackupBeforeMove([
-      {
-        compressedPath: "Compressed/Images/move-original.jpg",
-        originalPath: "Images/move-original.jpg",
-        relativePath: "Images/move-original.jpg",
-        name: "move-original.jpg",
-        size: 50
-      }
-    ]);
-    assert(retentionCalls === 0, "Image backup retention ran while autoBackupsRetentionEnabled was false");
-
-    plugin.settings.autoBackupsRetentionEnabled = true;
-    await plugin.moveService.createBackupBeforeMove([
-      {
-        compressedPath: "Compressed/Images/move-original.jpg",
-        originalPath: "Images/move-original.jpg",
-        relativePath: "Images/move-original.jpg",
-        name: "move-original.jpg",
-        size: 50
-      }
-    ]);
-    assert(retentionCalls === 1, "Image backup retention did not run while autoBackupsRetentionEnabled was true");
-
-    plugin.moveService.applyBackupsRetention = originalApplyBackupsRetention;
-    const originalDeleteDirectoryForClear = plugin.moveService.deleteDirectoryRecursiveAsync;
-    try {
-      const clearBackupsRoot = plugin.getBackupStoragePaths().originalFilesBackups;
-      const backupDirs = [
-        plugin.getPlatformPorts().fs.joinPath(clearBackupsRoot, "backup-a"),
-        plugin.getPlatformPorts().fs.joinPath(clearBackupsRoot, "backup-b"),
-        plugin.getPlatformPorts().fs.joinPath(clearBackupsRoot, "backup-c")
-      ];
-      const nativeBackupDirs = backupDirs.map((backupDir) => path.join(backupTemp, ...backupDir.split("/")));
-      for (const backupDir of nativeBackupDirs) {
-        fs.mkdirSync(path.join(backupDir, "nested"), { recursive: true });
-        fs.writeFileSync(path.join(backupDir, "nested", "image.jpg"), "backup");
-      }
-      const backupMarkerFile = path.join(backupTemp, ...plugin.getPlatformPorts().fs.joinPath(clearBackupsRoot, "not-a-directory.txt").split("/"));
-      fs.writeFileSync(backupMarkerFile, "keep");
-      let activeBackupDeletes = 0;
-      let maxActiveBackupDeletes = 0;
-      plugin.moveService.deleteDirectoryRecursiveAsync = async function (dirPath) {
-        activeBackupDeletes += 1;
-        maxActiveBackupDeletes = Math.max(maxActiveBackupDeletes, activeBackupDeletes);
-        try {
-          await Promise.resolve();
-          return await originalDeleteDirectoryForClear.call(this, dirPath);
-        } finally {
-          activeBackupDeletes -= 1;
-        }
-      };
-      await plugin.clearOriginalFilesBackups();
-      assert(maxActiveBackupDeletes > 1, "Original-files backup cleanup did not delete directories concurrently");
-      assert(nativeBackupDirs.every((backupDir) => !fs.existsSync(backupDir)), "Original-files backup cleanup left backup directories behind");
-      assert(!fs.existsSync(backupMarkerFile), "Original-files backup cleanup left an orphan file in backupDir");
-    } finally {
-      plugin.moveService.deleteDirectoryRecursiveAsync = originalDeleteDirectoryForClear;
-    }
-    const retentionRootPath = "original-files-backups-retention";
-    const retentionRoot = path.join(backupTemp, retentionRootPath);
-    const expiredBackup = path.join(retentionRoot, "backup-expired");
-    const freshBackup = path.join(retentionRoot, "backup-fresh");
-    fs.mkdirSync(path.join(expiredBackup, "nested"), { recursive: true });
-    fs.mkdirSync(freshBackup, { recursive: true });
-    fs.writeFileSync(path.join(expiredBackup, "nested", "old.txt"), "old");
-    const oldTime = new Date(Date.now() - 5 * 24 * 60 * 60 * 1000);
-    fs.utimesSync(path.join(expiredBackup, "nested", "old.txt"), oldTime, oldTime);
-    fs.utimesSync(path.join(expiredBackup, "nested"), oldTime, oldTime);
-    fs.utimesSync(expiredBackup, oldTime, oldTime);
-    plugin.settings.autoBackupsRetentionDays = 0.001;
-    await plugin.moveService.applyBackupsRetention(retentionRootPath);
-    assert(fs.existsSync(expiredBackup), "Fractional image backup retention days deleted backups");
-    assert(fs.existsSync(freshBackup), "Fractional image backup retention days removed a fresh backup");
-    plugin.settings.autoBackupsRetentionDays = 1;
-    await plugin.moveService.applyBackupsRetention(retentionRootPath);
-    assert(!fs.existsSync(expiredBackup), "Expired image backup directory was not removed");
-    assert(fs.existsSync(freshBackup), "Fresh image backup directory was removed by retention");
-
-    const concurrentCleanupDir = path.join(retentionRoot, "concurrent-cleanup");
-    const concurrentCleanupPath = `${retentionRootPath}/concurrent-cleanup`;
-    fs.mkdirSync(concurrentCleanupDir, { recursive: true });
-    fs.writeFileSync(path.join(concurrentCleanupDir, "snapshot.txt"), "snapshot");
-    const backupFsPortForConcurrentCleanup = plugin.getPlatformPorts().fs;
-    const originalListEntriesForConcurrentCleanup = backupFsPortForConcurrentCleanup.listEntries;
-    let injectedConcurrentChild = false;
-    try {
-      backupFsPortForConcurrentCleanup.listEntries = async function(dirPath) {
-        const entries = await originalListEntriesForConcurrentCleanup.call(this, dirPath);
-        if (!injectedConcurrentChild && path.resolve(backupFsPortForConcurrentCleanup.resolvePath(String(dirPath))) === path.resolve(concurrentCleanupDir)) {
-          injectedConcurrentChild = true;
-          fs.writeFileSync(path.join(concurrentCleanupDir, "sync-child.txt"), "sync");
-        }
-        return entries;
-      };
-      const concurrentCleanupRemoved = await plugin.moveService.deleteDirectoryRecursiveAsync(concurrentCleanupPath);
-      assert(concurrentCleanupRemoved === false, "Directory cleanup reported success after Sync created a child outside its snapshot");
-    } finally {
-      backupFsPortForConcurrentCleanup.listEntries = originalListEntriesForConcurrentCleanup;
-    }
-    assert(fs.existsSync(path.join(concurrentCleanupDir, "sync-child.txt")), "Directory cleanup deleted a Sync-created child");
-    assert(fs.existsSync(concurrentCleanupDir), "Directory cleanup recursively removed a directory that gained a new child");
-
-    const replacementCleanupDir = path.join(retentionRoot, "replacement-cleanup");
-    const replacementCleanupPath = `${retentionRootPath}/replacement-cleanup`;
-    const replacementCleanupFile = path.join(replacementCleanupDir, "snapshot.txt");
-    fs.mkdirSync(replacementCleanupDir, { recursive: true });
-    fs.writeFileSync(replacementCleanupFile, "snapshot-old");
-    const originalRemoveMatchingVersion = plugin.moveService.removeFileVersionIfContentMatches;
-    let replacementCleanupInjected = false;
-    try {
-      plugin.moveService.removeFileVersionIfContentMatches = async function(filePath, expectedSha256) {
-        if (!replacementCleanupInjected && path.resolve(backupFsPortForConcurrentCleanup.resolvePath(String(filePath))) === path.resolve(replacementCleanupFile)) {
-          replacementCleanupInjected = true;
-          fs.writeFileSync(replacementCleanupFile, "sync-same-name-replacement");
-        }
-        return await originalRemoveMatchingVersion.call(this, filePath, expectedSha256);
-      };
-      const replacementCleanupRemoved = await plugin.moveService.deleteDirectoryRecursiveAsync(replacementCleanupPath);
-      assert(replacementCleanupRemoved === false, "Directory cleanup reported success after a same-name file replacement");
-    } finally {
-      plugin.moveService.removeFileVersionIfContentMatches = originalRemoveMatchingVersion;
-    }
-    assert(replacementCleanupInjected, "Directory cleanup replacement test did not reach the conditional deletion boundary");
-    assert(fs.existsSync(replacementCleanupFile) && fs.readFileSync(replacementCleanupFile, "utf8") === "sync-same-name-replacement", "Directory cleanup deleted the same-name replacement published after its hash snapshot");
-  } finally {
-    fs.rmSync(backupTemp, { recursive: true, force: true });
-  }
-
-  // ==== Mobile platform profile ====
-  // Re-evaluates the built bundle with every Node/Electron module banned and a
-  // DataAdapter-only fake app, then drives init -> compress -> cache ->
-  // move+backup -> validated restore/rollback -> async unload flush. Cache keys must stay
-  // byte-identical to Node crypto (desktop) output.
-  await withTestTimeout("mobile platform profile", (async () => {
-    const MobileObsidianMock = require("obsidian");
-    const originalPlatformState = { ...MobileObsidianMock.Platform };
-	    const previousMobileWorker = global.Worker;
-    const stubbedSetTimeout = global.setTimeout;
-    const stubbedClearTimeout = global.clearTimeout;
-    const artifactPath = require.resolve(artifact);
-    const mobileTemp = fs.mkdtempSync(path.join(os.tmpdir(), "lic-mobile-"));
-	    const originalConsoleErrorForMobile = console.error;
-	    try {
-	      const mobileJournalDir = ".local-image-compress/recovery";
-	      const mobileLegacyJournalPath = `${mobileJournalDir}/mobile-replacement-journal-v1.json`;
-	      const mobileJournalFilePattern = /^mobile-replacement-journal-v2-[a-f0-9]{32}-[a-f0-9]{32}\.json$/i;
-	      const serializeMobileJournal = (journal) => {
-	        const payload = {
-	          version: 2,
-	          ownerId: journal.ownerId,
-	          transactionId: journal.transactionId,
-	          stagedPath: journal.stagedPath,
-	          targetPath: journal.targetPath,
-	          rollbackPath: journal.rollbackPath,
-	          stagedSha256: journal.stagedSha256,
-	          expectedTargetSha256: journal.expectedTargetSha256,
-	          rollbackSha256: journal.rollbackSha256,
-	          phase: journal.phase
-	        };
-	        return JSON.stringify({ ...payload, checksum: crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex") });
-	      };
-	      const getMobileJournalPath = (journal) => {
-	        return `${mobileJournalDir}/mobile-replacement-journal-v2-${journal.ownerId}-${journal.transactionId}.json`;
-	      };
-	      const isMobileJournalPath = (vaultPath) => {
-	        const normalized = String(vaultPath || "").replace(/\\/g, "/");
-	        return normalized === mobileLegacyJournalPath
-	          || (path.posix.dirname(normalized) === mobileJournalDir && mobileJournalFilePattern.test(path.posix.basename(normalized)));
-	      };
-      // The bundled js-md5/js-sha256 must take their pure-JS path like on a
-      // real mobile webview, not their Node crypto fast path.
-      global.window.JS_SHA256_NO_NODE_JS = true;
-      global.window.JS_MD5_NO_NODE_JS = true;
-      global.setTimeout = originalGlobals.setTimeout;
-      global.clearTimeout = originalGlobals.clearTimeout;
-      Object.assign(MobileObsidianMock.Platform, {
-        isDesktopApp: false,
-        isMobile: true,
-        isMobileApp: true,
-        isWin: false,
-        isMacOS: false,
-        isLinux: false,
-        isIosApp: true,
-        isAndroidApp: false
-      });
-      global.Worker = class MobileFakeWorker {
-        constructor() {
-          this.onmessage = null;
-          this.onerror = null;
-        }
-        postMessage(message) {
-          const reply = message && message.type === "init"
-            ? { id: message.id, type: "ready" }
-            : { id: message && message.id, type: "result", ok: true, output: createValidEncodedOutput("jpeg") };
-          queueMicrotask(() => {
-            this.onmessage?.({ data: reply });
-          });
-        }
-        terminate() {}
-      };
-
-	      const resolveMobilePath = (vaultPath) => path.join(mobileTemp, ...String(vaultPath || "").split("/").filter(Boolean));
-	      let mobileReadBinaryCalls = 0;
-	      let mobileBytesInFlight = 0;
-	      let mobilePeakBytesInFlight = 0;
-	      let mobileRenameFailure = null;
-	      let mobileTrashFailure = null;
-	      let mobileProcessBarrier = null;
-	      const mobileLocalTrash = [];
-	      const mobileAdapter = {
-	        // Adversarial capability shape: mobile host must win even when an
-	        // adapter happens to expose a desktop-looking method.
-	        getBasePath() {
-	          return mobileTemp;
-	        },
-        async exists(vaultPath) {
-          return fs.existsSync(resolveMobilePath(vaultPath));
-        },
-        async stat(vaultPath) {
-          try {
-            const stats = fs.statSync(resolveMobilePath(vaultPath));
-            return { type: stats.isDirectory() ? "folder" : "file", ctime: stats.ctimeMs, mtime: stats.mtimeMs, size: stats.size };
-          } catch {
-            return null;
-          }
-        },
-        async list(vaultPath) {
-          const prefix = String(vaultPath || "").replace(/\/+$/, "");
-          const listedFiles = [];
-          const listedFolders = [];
-          for (const entry of fs.readdirSync(resolveMobilePath(vaultPath), { withFileTypes: true })) {
-            (entry.isDirectory() ? listedFolders : listedFiles).push(prefix ? `${prefix}/${entry.name}` : entry.name);
-          }
-          return { files: listedFiles, folders: listedFolders };
-        },
-        async read(vaultPath) {
-          return fs.readFileSync(resolveMobilePath(vaultPath), "utf8");
-        },
-	        async readBinary(vaultPath) {
-	          const buffer = fs.readFileSync(resolveMobilePath(vaultPath));
-	          mobileReadBinaryCalls += 1;
-	          mobileBytesInFlight += buffer.byteLength;
-	          mobilePeakBytesInFlight = Math.max(mobilePeakBytesInFlight, mobileBytesInFlight);
-	          await new Promise((resolve) => setImmediate(resolve));
-	          mobileBytesInFlight -= buffer.byteLength;
-	          return buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength);
-        },
-	        async write(vaultPath, text) {
-	          fs.mkdirSync(path.dirname(resolveMobilePath(vaultPath)), { recursive: true });
-          fs.writeFileSync(resolveMobilePath(vaultPath), text);
-        },
-        async writeBinary(vaultPath, data) {
-          fs.mkdirSync(path.dirname(resolveMobilePath(vaultPath)), { recursive: true });
-          fs.writeFileSync(resolveMobilePath(vaultPath), Buffer.from(new Uint8Array(data)));
-        },
-        async mkdir(vaultPath) {
-          fs.mkdirSync(resolveMobilePath(vaultPath), { recursive: true });
-        },
-        async rmdir(vaultPath, recursive) {
-          if (recursive) {
-            fs.rmSync(resolveMobilePath(vaultPath), { recursive: true, force: false });
-          } else {
-            fs.rmdirSync(resolveMobilePath(vaultPath));
-          }
-	        },
-	        async remove(vaultPath) {
-	          fs.unlinkSync(resolveMobilePath(vaultPath));
-	        },
-	        async trashLocal(vaultPath) {
-	          if (mobileTrashFailure && mobileTrashFailure(String(vaultPath))) {
-	            throw new Error(`Injected mobile trash failure: ${vaultPath}`);
-	          }
-	          const sourcePath = resolveMobilePath(vaultPath);
-	          const trashPath = `.trash-local/${Date.now()}-${mobileLocalTrash.length}-${path.posix.basename(String(vaultPath))}`;
-	          fs.mkdirSync(path.dirname(resolveMobilePath(trashPath)), { recursive: true });
-	          fs.renameSync(sourcePath, resolveMobilePath(trashPath));
-	          mobileLocalTrash.push({ sourcePath: String(vaultPath), trashPath });
-	        },
-	        async rename(fromPath, toPath) {
-	          const renameFailureMode = mobileRenameFailure && mobileRenameFailure(String(fromPath), String(toPath));
-	          if (renameFailureMode === "before") {
-	            throw new Error(`Injected mobile rename failure: ${fromPath} -> ${toPath}`);
-	          }
-	          if (fs.existsSync(resolveMobilePath(toPath))) {
-	            throw new Error(`Destination file already exists! ${toPath}`);
-	          }
-	          fs.mkdirSync(path.dirname(resolveMobilePath(toPath)), { recursive: true });
-	          fs.renameSync(resolveMobilePath(fromPath), resolveMobilePath(toPath));
-	          if (renameFailureMode === "after") {
-	            throw new Error(`Injected mobile rename after-effect failure: ${fromPath} -> ${toPath}`);
-	          }
-	        },
-	        async copy(fromPath, toPath) {
-	          fs.mkdirSync(path.dirname(resolveMobilePath(toPath)), { recursive: true });
-	          fs.copyFileSync(resolveMobilePath(fromPath), resolveMobilePath(toPath));
-	        },
-	        async process(vaultPath, update) {
-	          if (mobileProcessBarrier) {
-	            await mobileProcessBarrier(String(vaultPath));
-	          }
-	          const filePath = resolveMobilePath(vaultPath);
-	          const current = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
-	          const next = update(current);
-	          fs.mkdirSync(path.dirname(filePath), { recursive: true });
-	          fs.writeFileSync(filePath, next);
-	          return next;
-	        }
-	      };
-	      const listMobileJournalPaths = async () => {
-	        if (!await mobileAdapter.exists(mobileJournalDir)) return [];
-	        const listing = await mobileAdapter.list(mobileJournalDir);
-	        return listing.files.filter(isMobileJournalPath).sort();
-	      };
-	      const writeMobileJournal = async (journal, journalPath = getMobileJournalPath(journal)) => {
-	        const serialized = serializeMobileJournal(journal);
-	        if (await mobileAdapter.exists(journalPath)) {
-	          await mobileAdapter.process(journalPath, () => serialized);
-	        } else {
-	          await mobileAdapter.write(journalPath, serialized);
-	        }
-	      };
-      const mobileFiles = [];
-      const mobileLayoutCallbacks = [];
-      const mobileApp = {
-        vault: {
-          configDir: ".obsidian",
-          adapter: mobileAdapter,
-          getFiles: () => mobileFiles,
-          getAllLoadedFiles: () => [],
-          on: (name) => ({ scope: "vault", name }),
-          getFileByPath: (filePath) => mobileFiles.find((file) => file.path === filePath) || null,
-          getAbstractFileByPath: (filePath) => mobileFiles.find((file) => file.path === filePath) || null,
-          createBinary: async (filePath, data) => {
-            const resolvedPath = resolveMobilePath(filePath);
-            fs.mkdirSync(path.dirname(resolvedPath), { recursive: true });
-            fs.writeFileSync(resolvedPath, Buffer.from(new Uint8Array(data)), { flag: "wx" });
-          },
-          readBinary: async (file) => await mobileAdapter.readBinary(file.path),
-          cachedRead: async () => ""
-        },
-        workspace: {
-          activeWindow: global.window,
-          onLayoutReady: (callback) => mobileLayoutCallbacks.push(callback),
-          on: (name) => ({ scope: "workspace", name }),
-          iterateAllLeaves: () => {},
-          getActiveFile: () => null
-        },
-        plugins: {
-          enabledPlugins: new Set(),
-          disablePlugin: async () => {},
-          enablePlugin: async () => {}
-        }
-      };
-
-      mobileNodeModuleBan = true;
-      delete require.cache[artifactPath];
-      const mobileModule = require(artifact);
-      const MobilePluginClass = mobileModule.default || mobileModule;
-      assert(typeof MobilePluginClass === "function", "Mobile bundle evaluation did not expose the plugin class");
-
-      const mobilePlugin = new MobilePluginClass();
-      mobilePlugin.app = mobileApp;
-      mobilePlugin.manifest = {
-        id: "local-image-compress",
-        name: "Local Image Compress",
-        dir: ".obsidian/plugins/local-image-compress"
-      };
-      const ribbonRegistrations = [];
-	      mobilePlugin.addRibbonIcon = (icon, title, callback) => {
-	        ribbonRegistrations.push({ icon, title, callback });
-        return createMockElement();
-      };
-      mobilePlugin.onload();
-      for (const callback of mobileLayoutCallbacks) {
-        callback();
-      }
-      await mobilePlugin.initializationPromise;
-      assert(mobilePlugin.isInitialized === true, `Mobile plugin initialization failed: ${mobilePlugin.initializationError}`);
-      assert(mobilePlugin.cache.ports.fs.sync === null, "Mobile profile did not select the adapter fs port");
-      assert(mobilePlugin.cache.ports.fs.restoreProbe === null, "Mobile profile unexpectedly exposes a restore probe");
-	      assert(ribbonRegistrations.length === 1, "Mobile profile did not register the ribbon menu trigger");
-	      const originalMobileShowMenu = mobilePlugin.statusBarController.showMenu;
-	      let mobileRibbonMenuCalls = 0;
-	      mobilePlugin.statusBarController.showMenu = async () => {
-	        mobileRibbonMenuCalls += 1;
-	      };
-	      await ribbonRegistrations[0].callback({ preventDefault() {} });
-	      mobilePlugin.statusBarController.showMenu = originalMobileShowMenu;
-	      assert(mobileRibbonMenuCalls === 1, "Mobile ribbon action did not open the status menu");
-	      assert(await mobileAdapter.exists(".obsidian/plugins/local-image-compress/tinyLocal-cache.json"), "Mobile cache file was not created through the adapter");
-	      assert(mobilePlugin.compressor.activeWorkerCount === 1, `Mobile worker pool must stay at 1, got ${mobilePlugin.compressor.activeWorkerCount}`);
-	      assert(mobilePlugin.cache.ports.fs.writeExclusive === null, "Mobile profile still exposes a false exclusive-create capability");
-	      assert(typeof mobilePlugin.cache.ports.fs.processTextAtomically === "function", "Mobile profile does not expose atomic text processing");
-	      const originalMobileMkdir = mobileAdapter.mkdir;
-	      mobileAdapter.mkdir = async (vaultPath) => {
-	        await originalMobileMkdir(vaultPath);
-	        if (vaultPath === "Race/Nested") {
-	          throw new Error("simulated duplicate mkdir race");
-	        }
-	      };
-	      try {
-	        await mobilePlugin.getPlatformPorts().fs.mkdir("Race/Nested");
-	      } finally {
-	        mobileAdapter.mkdir = originalMobileMkdir;
-	      }
-	      assert(await mobileAdapter.exists("Race/Nested"), "Mobile FsPort did not tolerate a duplicate mkdir race");
-
-	      const budgetFs = mobilePlugin.getPlatformPorts().fs;
-	      const budgetFile = Object.assign(new MobileObsidianMock.TFile(), createMockFile("Budget/shared.bin", 16, 1));
-	      await mobileAdapter.writeBinary(budgetFile.path, toArrayBuffer(Buffer.alloc(16, 0x5a)));
-	      mobileFiles.push(budgetFile);
-	      let releaseHeldBudget = null;
-	      let markBudgetEntered = null;
-	      const budgetEntered = new Promise((resolve) => { markBudgetEntered = resolve; });
-	      const heldBudget = budgetFs.runBufferedOperation(async () => {
-	        markBudgetEntered();
-	        await new Promise((resolve) => { releaseHeldBudget = resolve; });
-	      });
-	      await budgetEntered;
-	      const readsBeforeQueuedBudgetWork = mobileReadBinaryCalls;
-	      const queuedHash = mobilePlugin.getPlatformPorts().hash.fileSha256Hex(budgetFile.path);
-	      const queuedCacheFingerprint = mobilePlugin.cache.getFileMd5(budgetFile);
-	      await new Promise((resolve) => setImmediate(resolve));
-	      assert(mobileReadBinaryCalls === readsBeforeQueuedBudgetWork, "Hash/cache full-buffer reads started while another mobile budget owner was active");
-	      releaseHeldBudget();
-	      await heldBudget;
-	      const [budgetHash, budgetMd5] = await Promise.all([queuedHash, queuedCacheFingerprint]);
-	      assert(budgetHash === crypto.createHash("sha256").update(Buffer.alloc(16, 0x5a)).digest("hex") && budgetMd5 === crypto.createHash("md5").update(Buffer.alloc(16, 0x5a)).digest("hex"), "Queued mobile budget operations returned incorrect hashes");
-
-	      const originalBudgetStat = mobileAdapter.stat;
-	      const originalBudgetReadBinary = mobileAdapter.readBinary;
-	      const growthPath = "Budget/growth.bin";
-	      const mobileBufferedLimit = mobilePlugin.getPlatformPorts().runtime.maxBufferedFileBytes;
-	      assert(typeof mobileBufferedLimit === "number", "Mobile profile is missing its buffered byte limit");
-	      try {
-	        mobileAdapter.stat = async (vaultPath) => String(vaultPath) === growthPath
-	          ? { type: "file", ctime: 1, mtime: 1, size: 1 }
-	          : await originalBudgetStat.call(mobileAdapter, vaultPath);
-	        mobileAdapter.readBinary = async (vaultPath) => String(vaultPath) === growthPath
-	          ? new ArrayBuffer(mobileBufferedLimit + 1)
-	          : await originalBudgetReadBinary.call(mobileAdapter, vaultPath);
-	        await assert.rejects(() => mobilePlugin.getPlatformPorts().hash.fileSha256Hex(growthPath), /maintenance limit after read/);
-	      } finally {
-	        mobileAdapter.stat = originalBudgetStat;
-	        mobileAdapter.readBinary = originalBudgetReadBinary;
-	      }
-
-	      const growthTextPath = "Budget/growth.txt";
-	      const oversizedStatTextPath = "Budget/oversized-stat.txt";
-	      const originalBudgetReadText = mobileAdapter.read;
-	      let oversizedTextRead = false;
-	      let oversizedStatTextReads = 0;
-	      try {
-	        mobileAdapter.stat = async (vaultPath) => {
-	          if (String(vaultPath) === growthTextPath) return { type: "file", ctime: 1, mtime: 1, size: 1 };
-	          if (String(vaultPath) === oversizedStatTextPath) return { type: "file", ctime: 1, mtime: 1, size: mobileBufferedLimit + 1 };
-	          return await originalBudgetStat.call(mobileAdapter, vaultPath);
-	        };
-	        mobileAdapter.read = async (vaultPath) => {
-	          if (String(vaultPath) === growthTextPath) {
-	            oversizedTextRead = true;
-	            return "x".repeat(mobileBufferedLimit + 1);
-	          }
-	          if (String(vaultPath) === oversizedStatTextPath) {
-	            oversizedStatTextReads += 1;
-	            return "must-not-be-read";
-	          }
-	          return await originalBudgetReadText.call(mobileAdapter, vaultPath);
-	        };
-	        await assert.rejects(() => budgetFs.readText(oversizedStatTextPath), /maintenance limit:/);
-	        assert(oversizedStatTextReads === 0, "Mobile readText ignored its pre-read stat limit");
-	        await assert.rejects(() => budgetFs.readText(growthTextPath), /maintenance limit after read/);
-	      } finally {
-	        mobileAdapter.stat = originalBudgetStat;
-	        mobileAdapter.read = originalBudgetReadText;
-	      }
-	      assert(oversizedTextRead, "Mobile readText did not exercise its post-read UTF-8 byte limit after stale stat");
-
-	      const serializedTextPath = "Budget/serialized.txt";
-	      const serializedBinaryPath = "Budget/serialized.bin";
-	      await mobileAdapter.write(serializedTextPath, "serialized-text");
-	      await mobileAdapter.writeBinary(serializedBinaryPath, toArrayBuffer(Buffer.from("serialized-binary")));
-	      const serializedReadText = mobileAdapter.read;
-	      const serializedReadBinary = mobileAdapter.readBinary;
-	      let activeBufferedAdapterReads = 0;
-	      let peakBufferedAdapterReads = 0;
-	      let serializedBinaryReadCalls = 0;
-	      let releaseSerializedTextRead = null;
-	      let markSerializedTextRead = null;
-	      let holdSerializedTextRead = true;
-	      const serializedTextReadEntered = new Promise((resolve) => { markSerializedTextRead = resolve; });
-	      const trackBufferedAdapterRead = async (operation) => {
-	        activeBufferedAdapterReads += 1;
-	        peakBufferedAdapterReads = Math.max(peakBufferedAdapterReads, activeBufferedAdapterReads);
-	        try {
-	          return await operation();
-	        } finally {
-	          activeBufferedAdapterReads -= 1;
-	        }
-	      };
-	      try {
-	        mobileAdapter.read = async (vaultPath) => await trackBufferedAdapterRead(async () => {
-	          if (holdSerializedTextRead && String(vaultPath) === serializedTextPath) {
-	            markSerializedTextRead();
-	            await new Promise((resolve) => { releaseSerializedTextRead = resolve; });
-	          }
-	          return await serializedReadText.call(mobileAdapter, vaultPath);
-	        });
-	        mobileAdapter.readBinary = async (vaultPath) => await trackBufferedAdapterRead(async () => {
-	          if (String(vaultPath) === serializedBinaryPath) {
-	            serializedBinaryReadCalls += 1;
-	          }
-	          return await serializedReadBinary.call(mobileAdapter, vaultPath);
-	        });
-	        const serializedTextPromise = budgetFs.readText(serializedTextPath);
-	        await serializedTextReadEntered;
-	        const serializedBinaryPromise = budgetFs.readBinary(serializedBinaryPath);
-	        await new Promise((resolve) => setImmediate(resolve));
-	        assert(serializedBinaryReadCalls === 0 && peakBufferedAdapterReads === 1, "Mobile binary read overlapped an active text full-buffer read");
-	        holdSerializedTextRead = false;
-	        releaseSerializedTextRead();
-	        const [serializedText, serializedBinary] = await Promise.all([serializedTextPromise, serializedBinaryPromise]);
-	        assert(serializedText === "serialized-text" && Buffer.from(serializedBinary).toString("utf8") === "serialized-binary", "Serialized mobile text/binary reads returned incorrect data");
-	        await withTestTimeout("nested mobile buffered-operation token", budgetFs.runBufferedOperation(async (token) => {
-	          await budgetFs.runBufferedOperation(async (nestedToken) => {
-	            assert(nestedToken === token, "Nested mobile buffered operation changed its ownership token");
-	            assert(await budgetFs.readText(serializedTextPath, nestedToken) === "serialized-text", "Nested-token mobile text read returned incorrect data");
-	            assert(Buffer.from(await budgetFs.readBinary(serializedBinaryPath, nestedToken)).toString("utf8") === "serialized-binary", "Nested-token mobile binary read returned incorrect data");
-	            assert(
-	              await mobilePlugin.getPlatformPorts().hash.fileSha256Hex(serializedBinaryPath, nestedToken) === crypto.createHash("sha256").update(Buffer.from("serialized-binary")).digest("hex"),
-	              "Nested-token mobile hash returned incorrect data"
-	            );
-	          }, token);
-	        }), 1000);
-	        assert(peakBufferedAdapterReads === 1, `Mobile full-buffer adapter reads overlapped: ${peakBufferedAdapterReads}`);
-	      } finally {
-	        if (holdSerializedTextRead && releaseSerializedTextRead) {
-	          releaseSerializedTextRead();
-	        }
-	        mobileAdapter.read = serializedReadText;
-	        mobileAdapter.readBinary = serializedReadBinary;
-	      }
-
-	      const originalMobileSetting = MobileObsidianMock.Setting;
-	      const originalMobileNotice = MobileObsidianMock.Notice;
-	      const originalMobileBackups = mobilePlugin.cache.getAvailableBackups;
-	      const originalMobileRestore = mobilePlugin.cache.restoreFromBackup;
-	      const originalMobileRebuild = mobilePlugin.rebuildImageIndex;
-	      const originalMobileStatusUpdate = mobilePlugin.statusBarController.update;
-	      const mobileNotices = [];
-	      let restoreDropdownChange = null;
-	      let restoreRebuildCalls = 0;
-	      let restoreStatusCalls = 0;
-	      try {
-	        MobileObsidianMock.Setting = class {
-	          constructor() {}
-	          setName() { return this; }
-	          setDesc() { return this; }
-	          setHeading() { return this; }
-	          setDisabled() { return this; }
-	          addButton(callback) {
-	            const button = { setButtonText() { return button; }, onClick() { return button; } };
-	            callback(button);
-	            return this;
-	          }
-	          addDropdown(callback) {
-	            const dropdown = {
-	              addOption() { return dropdown; },
-	              onChange(handler) { restoreDropdownChange = handler; return dropdown; }
-	            };
-	            callback(dropdown);
-	            return this;
-	          }
-	        };
-	        MobileObsidianMock.Notice = class {
-	          constructor(message) { mobileNotices.push(String(message)); }
-	        };
-	        mobilePlugin.cache.getAvailableBackups = async () => ["tinyLocal-cache-backup-2026-01-01T00-00-00-000.json"];
-	        mobilePlugin.cache.restoreFromBackup = async () => false;
-	        mobilePlugin.rebuildImageIndex = async () => { restoreRebuildCalls += 1; };
-	        mobilePlugin.statusBarController.update = async () => { restoreStatusCalls += 1; };
-	        await mobilePlugin.settingsTab.renderCacheBackupsSection(createMockElement());
-	        assert(typeof restoreDropdownChange === "function", "Mobile restore-capable settings did not wire the dropdown action");
-	        await restoreDropdownChange("tinyLocal-cache-backup-2026-01-01T00-00-00-000.json");
-	        assert(restoreRebuildCalls === 0 && restoreStatusCalls === 0, "Failed restore still rebuilt the index or updated status");
-	        assert(mobileNotices.some((message) => message.includes("Operation failed")) && !mobileNotices.some((message) => message.includes("Cache cleared")), "Failed restore emitted a success-like Notice");
-	      } finally {
-	        MobileObsidianMock.Setting = originalMobileSetting;
-	        MobileObsidianMock.Notice = originalMobileNotice;
-	        mobilePlugin.cache.getAvailableBackups = originalMobileBackups;
-	        mobilePlugin.cache.restoreFromBackup = originalMobileRestore;
-	        mobilePlugin.rebuildImageIndex = originalMobileRebuild;
-	        mobilePlugin.statusBarController.update = originalMobileStatusUpdate;
-	      }
-
-	      const mobileCachePath = ".obsidian/plugins/local-image-compress/tinyLocal-cache.json";
-	      await mobileAdapter.remove(mobileCachePath);
-	      const emptyMobileCache = JSON.stringify({ entries: {}, version: "2.0.0" });
-	      const concurrentEntry = (pathValue, timestamp) => ({
-	        path: pathValue,
-	        md5: "",
-	        mtime: timestamp,
-	        timestamp,
-	        lastAccessMs: timestamp,
-	        originalSize: 1,
-	        sourceMtime: timestamp,
-	        sourceSize: 1,
-	        state: "skipped",
-	        stateUpdatedAt: timestamp,
-	        skipReason: "too_large",
-	        compressionSettingsKey: "png:limits:25:50:too_large"
-	      });
-	      const concurrentPayloadA = JSON.stringify({ entries: { "v2:mobile-a": concurrentEntry("Images/mobile-a.png", 101) }, version: "2.0.0" });
-	      const concurrentPayloadB = JSON.stringify({ entries: { "v2:mobile-b": concurrentEntry("Images/mobile-b.png", 102) }, version: "2.0.0" });
-	      await Promise.all([
-	        mobilePlugin.cache.ports.fs.processTextAtomically(mobileCachePath, emptyMobileCache, (current) => mobilePlugin.cache.buildMergedCachePayload(concurrentPayloadA, current)),
-	        mobilePlugin.cache.ports.fs.processTextAtomically(mobileCachePath, emptyMobileCache, (current) => mobilePlugin.cache.buildMergedCachePayload(concurrentPayloadB, current))
-	      ]);
-	      const concurrentCache = JSON.parse(await mobileAdapter.read(mobileCachePath));
-	      const concurrentCachePaths = new Set(Object.values(concurrentCache.entries).map((entry) => entry.path));
-	      assert(concurrentCachePaths.has("Images/mobile-a.png") && concurrentCachePaths.has("Images/mobile-b.png"), "Concurrent initial mobile cache writes lost an entry");
-
-	      await mobileAdapter.remove(mobileCachePath);
-	      const originalCreateBinaryForExternalCacheCreate = mobileApp.vault.createBinary;
-	      let externalCacheCreateInjected = false;
-	      mobileApp.vault.createBinary = async (filePath, data) => {
-	        if (!externalCacheCreateInjected && String(filePath) === mobileCachePath) {
-	          externalCacheCreateInjected = true;
-	          await mobileAdapter.write(mobileCachePath, concurrentPayloadB);
-	        }
-	        return await originalCreateBinaryForExternalCacheCreate.call(mobileApp.vault, filePath, data);
-	      };
-	      try {
-	        await mobilePlugin.cache.ports.fs.processTextAtomically(
-	          mobileCachePath,
-	          emptyMobileCache,
-	          (current) => mobilePlugin.cache.buildMergedCachePayload(concurrentPayloadA, current)
-	        );
-	      } finally {
-	        mobileApp.vault.createBinary = originalCreateBinaryForExternalCacheCreate;
-	      }
-	      const externallyCreatedCache = JSON.parse(await mobileAdapter.read(mobileCachePath));
-	      const externallyCreatedPaths = new Set(Object.values(externallyCreatedCache.entries).map((entry) => entry.path));
-	      assert(externalCacheCreateInjected && externallyCreatedPaths.has("Images/mobile-a.png") && externallyCreatedPaths.has("Images/mobile-b.png"), "Mobile cache initialization overwrote a cache created concurrently by Sync");
-	      const mobilePluginDirListing = await mobileAdapter.list(".obsidian/plugins/local-image-compress");
-	      assert(!mobilePluginDirListing.files.some((filePath) => String(filePath).includes(".tinylocal-init-")), "Mobile cache initialization left an owned temp file");
-
-	      const mobileFs = mobilePlugin.getPlatformPorts().fs;
-	      for (const invalidMobilePath of ["/tmp/absolute-mobile.bin", "C:\\Vault\\absolute-mobile.bin", "../mobile-traversal.bin"]) {
-	        await assert.rejects(
-	          () => mobileFs.readText(invalidMobilePath),
-	          /requires a vault-relative path/,
-	          `Mobile FsPort accepted a non-vault-relative path: ${invalidMobilePath}`
-	        );
-	        await assert.rejects(
-	          () => mobileFs.fsyncBestEffort(invalidMobilePath),
-	          /requires a vault-relative path/,
-	          `Mobile FsPort.fsyncBestEffort hid a non-vault-relative path: ${invalidMobilePath}`
-	        );
-	      }
-	      const exclusiveCopySource = "Exclusive/source.bin";
-	      const exclusiveCopyTarget = "Exclusive/target.bin";
-	      await mobileAdapter.writeBinary(exclusiveCopySource, toArrayBuffer(Buffer.from("exclusive-source")));
-	      const originalCreateBinaryForExclusiveCopy = mobileApp.vault.createBinary;
-	      let concurrentExclusiveTargetInjected = false;
-	      mobileApp.vault.createBinary = async (filePath, data) => {
-	        if (!concurrentExclusiveTargetInjected && String(filePath) === exclusiveCopyTarget) {
-	          concurrentExclusiveTargetInjected = true;
-	          await mobileAdapter.writeBinary(exclusiveCopyTarget, toArrayBuffer(Buffer.from("sync-winner")));
-	        }
-	        return await originalCreateBinaryForExclusiveCopy.call(mobileApp.vault, filePath, data);
-	      };
-	      try {
-	        await assert.rejects(() => mobileFs.copyFile(exclusiveCopySource, exclusiveCopyTarget, { exclusive: true }));
-	      } finally {
-	        mobileApp.vault.createBinary = originalCreateBinaryForExclusiveCopy;
-	      }
-	      assert(concurrentExclusiveTargetInjected, "Mobile exclusive-copy race did not inject a concurrent destination");
-	      assert.equal(await mobileAdapter.read(exclusiveCopyTarget), "sync-winner", "Mobile exclusive copy overwrote the concurrently published destination");
-
-	      const mobileCleanupBoundaryPath = "Cleanup/final-boundary.bin";
-	      const mobileCleanupBoundaryBytes = Buffer.from("mobile-cleanup-owned-revision");
-	      const mobileCleanupReplacementBytes = Buffer.from("mobile-sync-replacement-at-trash-boundary");
-	      await mobileAdapter.writeBinary(mobileCleanupBoundaryPath, toArrayBuffer(mobileCleanupBoundaryBytes));
-	      const originalTrashLocalForCleanupBoundary = mobileAdapter.trashLocal;
-	      let mobileCleanupBoundaryInjected = false;
-	      mobileAdapter.trashLocal = async (vaultPath) => {
-	        if (!mobileCleanupBoundaryInjected && path.posix.basename(String(vaultPath)).startsWith("final-boundary.bin.delete-")) {
-	          mobileCleanupBoundaryInjected = true;
-	          await mobileAdapter.writeBinary(vaultPath, toArrayBuffer(mobileCleanupReplacementBytes));
-	        }
-	        await originalTrashLocalForCleanupBoundary.call(mobileAdapter, vaultPath);
-	      };
-	      let mobileCleanupBoundaryResult;
-	      try {
-	        mobileCleanupBoundaryResult = await mobileFs.removeFileIfUnchanged(
-	          mobileCleanupBoundaryPath,
-	          crypto.createHash("sha256").update(mobileCleanupBoundaryBytes).digest("hex")
-	        );
-	      } finally {
-	        mobileAdapter.trashLocal = originalTrashLocalForCleanupBoundary;
-	      }
-	      const mobileCleanupTrashEntry = mobileLocalTrash.find((entry) => path.posix.basename(entry.sourcePath).startsWith("final-boundary.bin.delete-"));
-	      assert(mobileCleanupBoundaryResult.removed && mobileCleanupBoundaryResult.retainedConflictPath === null, "Mobile conditional cleanup did not logically remove its verified revision");
-	      assert(mobileCleanupBoundaryInjected && mobileCleanupTrashEntry, "Mobile cleanup regression did not inject at the final trash boundary");
-	      assert.equal(await mobileAdapter.read(mobileCleanupTrashEntry.trashPath), mobileCleanupReplacementBytes.toString(), "Mobile cleanup destroyed a Sync replacement published after its final hash check");
-
-	      const mobileTrashFailurePath = "Cleanup/trash-failure.bin";
-	      const mobileTrashFailureBytes = Buffer.from("mobile-cleanup-trash-failure-owned-revision");
-	      await mobileAdapter.writeBinary(mobileTrashFailurePath, toArrayBuffer(mobileTrashFailureBytes));
-	      const originalTrashLocalForFailure = mobileAdapter.trashLocal;
-	      let mobileTrashFailureCalls = 0;
-	      mobileAdapter.trashLocal = async (vaultPath) => {
-	        if (path.posix.basename(String(vaultPath)).startsWith("trash-failure.bin.delete-")) {
-	          mobileTrashFailureCalls += 1;
-	          throw new Error("simulated unavailable local trash");
-	        }
-	        await originalTrashLocalForFailure.call(mobileAdapter, vaultPath);
-	      };
-	      let mobileTrashFailureResult;
-	      try {
-	        mobileTrashFailureResult = await mobileFs.removeFileIfUnchanged(
-	          mobileTrashFailurePath,
-	          crypto.createHash("sha256").update(mobileTrashFailureBytes).digest("hex")
-	        );
-	      } finally {
-	        mobileAdapter.trashLocal = originalTrashLocalForFailure;
-	      }
-	      assert(!mobileTrashFailureResult.removed && mobileTrashFailureResult.retainedConflictPath, "Mobile cleanup did not report its single retained revision when local trash failed");
-	      assert(!await mobileAdapter.exists(mobileTrashFailurePath), "Mobile cleanup restored a failed-trash revision to the recovery journal path");
-	      assert(await mobileAdapter.exists(mobileTrashFailureResult.retainedConflictPath), "Mobile cleanup lost the detached revision after local trash failed");
-	      const mobileTrashFailureDirectory = path.posix.dirname(mobileTrashFailureResult.retainedConflictPath);
-	      const countMobileTrashFailureCopies = async () => (await mobileAdapter.list(mobileTrashFailureDirectory)).files
-	        .filter((filePath) => path.posix.basename(String(filePath)).startsWith("trash-failure.bin.delete-")).length;
-	      const retainedMobileTrashFailureCopies = await countMobileTrashFailureCopies();
-	      await mobileFs.recoverInterruptedReplacement();
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(mobileTrashFailureCalls === 1 && retainedMobileTrashFailureCopies === 1 && await countMobileTrashFailureCopies() === 1, "Repeated mobile recovery amplified a retained failed-trash revision");
-
-	      const mobileLifecycleTarget = "Replacement/lifecycle-final-target.bin";
-	      const mobileLifecycleStage = `Replacement/.lifecycle-final-target.bin.tinylocal-${Date.now()}-${"a".repeat(32)}.tmp`;
-	      const mobileLifecycleTargetBytes = Buffer.from("mobile-lifecycle-old-target");
-	      const mobileLifecycleStageBytes = Buffer.from("mobile-lifecycle-new-stage");
-	      await mobileAdapter.writeBinary(mobileLifecycleTarget, toArrayBuffer(mobileLifecycleTargetBytes));
-	      await mobileAdapter.writeBinary(mobileLifecycleStage, toArrayBuffer(mobileLifecycleStageBytes));
-	      const originalReadBinaryForLifecycleFence = mobileAdapter.readBinary;
-	      let lifecycleStageReads = 0;
-	      let mobileLifecycleCanCommit = true;
-	      let mobileCanCommitCalls = 0;
-	      let lifecycleStageReadsAtCommit = 0;
-	      mobileAdapter.readBinary = async (vaultPath) => {
-	        const data = await originalReadBinaryForLifecycleFence.call(mobileAdapter, vaultPath);
-	        if (String(vaultPath) === mobileLifecycleStage && ++lifecycleStageReads === 2) {
-	          mobileLifecycleCanCommit = false;
-	        }
-	        return data;
-	      };
-	      try {
-	        await assert.rejects(
-	          () => mobileFs.replaceFile(mobileLifecycleStage, mobileLifecycleTarget, {
-	            expectedTargetSha256: crypto.createHash("sha256").update(mobileLifecycleTargetBytes).digest("hex"),
-	            expectedStagedSha256: crypto.createHash("sha256").update(mobileLifecycleStageBytes).digest("hex"),
-	            canCommit: () => {
-	              mobileCanCommitCalls += 1;
-	              lifecycleStageReadsAtCommit = lifecycleStageReads;
-	              return mobileLifecycleCanCommit;
-	            }
-	          }),
-	          /cancelled before publication/
-	        );
-	      } finally {
-	        mobileAdapter.readBinary = originalReadBinaryForLifecycleFence;
-	      }
-	      assert(lifecycleStageReadsAtCommit === 2 && mobileCanCommitCalls === 1, "Mobile replacement did not evaluate lifecycle ownership after the final staged read");
-	      assert.equal(await mobileAdapter.read(mobileLifecycleTarget), mobileLifecycleTargetBytes.toString(), "Mobile final lifecycle fence failed to preserve the old target");
-
-	      await mobileAdapter.writeBinary("Replacement/target.bin", toArrayBuffer(Buffer.from("old")));
-	      const stagedReplacementPath = "Replacement/target.bin.tinylocal-1-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(stagedReplacementPath, toArrayBuffer(Buffer.from("new")));
-	      const originalCreateBinaryForReplacementFailure = mobileApp.vault.createBinary;
-	      let replacementCreateFailureInjected = false;
-	      mobileApp.vault.createBinary = async (filePath, data) => {
-	        if (!replacementCreateFailureInjected && String(filePath) === "Replacement/target.bin") {
-	          replacementCreateFailureInjected = true;
-	          throw new Error(`Injected mobile createBinary failure: ${filePath}`);
-	        }
-	        return await originalCreateBinaryForReplacementFailure.call(mobileApp.vault, filePath, data);
-	      };
-	      try {
-	        await assert.rejects(() => mobileFs.replaceFile(stagedReplacementPath, "Replacement/target.bin"), /Injected mobile createBinary failure/);
-	      } finally {
-	        mobileApp.vault.createBinary = originalCreateBinaryForReplacementFailure;
-	      }
-	      assert.equal(await mobileAdapter.read("Replacement/target.bin"), "old", "Mobile replacement failure did not restore the original target");
-
-	      const afterEffectPath = "Replacement/target.bin.tinylocal-2-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(afterEffectPath, toArrayBuffer(Buffer.from("after")));
-	      const originalCreateBinaryForAfterEffect = mobileApp.vault.createBinary;
-	      let replacementAfterEffectInjected = false;
-	      mobileApp.vault.createBinary = async (filePath, data) => {
-	        const result = await originalCreateBinaryForAfterEffect.call(mobileApp.vault, filePath, data);
-	        if (!replacementAfterEffectInjected && String(filePath) === "Replacement/target.bin") {
-	          replacementAfterEffectInjected = true;
-	          throw new Error(`Injected mobile createBinary after-effect failure: ${filePath}`);
-	        }
-	        return result;
-	      };
-	      try {
-	        await mobileFs.replaceFile(afterEffectPath, "Replacement/target.bin");
-	      } finally {
-	        mobileApp.vault.createBinary = originalCreateBinaryForAfterEffect;
-	      }
-	      assert.equal(await mobileAdapter.read("Replacement/target.bin"), "after", "Mobile replacement rejected a createBinary operation that had already landed");
-
-	      const cleanupPath = "Replacement/target.bin.tinylocal-3-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(cleanupPath, toArrayBuffer(Buffer.from("clean")));
-	      const originalRemoveForReplacementCleanup = mobileAdapter.remove;
-	      mobileAdapter.remove = async (vaultPath) => {
-	        if (String(vaultPath).includes("tinylocal-rollback")) {
-	          throw new Error(`Injected mobile transaction cleanup failure: ${vaultPath}`);
-	        }
-	        await originalRemoveForReplacementCleanup.call(mobileAdapter, vaultPath);
-	      };
-	      let cleanupReplacement;
-	      try {
-	        cleanupReplacement = await mobileFs.replaceFile(cleanupPath, "Replacement/target.bin");
-	      } finally {
-	        mobileAdapter.remove = originalRemoveForReplacementCleanup;
-	      }
-	      assert(cleanupReplacement.leftoverRollbackPath && await mobileAdapter.exists(cleanupReplacement.leftoverRollbackPath), "Mobile replacement did not report a leftover rollback file");
-	      const cleanupJournalPaths = await listMobileJournalPaths();
-	      assert(cleanupJournalPaths.length === 0, "Resolved mobile replacement retained a stale recovery journal");
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(await mobileAdapter.exists(cleanupReplacement.leftoverRollbackPath), "Startup maintenance deleted the exact rollback safety copy using mutable canonical proof");
-
-	      const noTrashTarget = "Replacement/no-vault-trash.bin";
-	      const noTrashStage = "Replacement/no-vault-trash.bin.tinylocal-4-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(noTrashTarget, toArrayBuffer(Buffer.from("old")));
-	      await mobileAdapter.writeBinary(noTrashStage, toArrayBuffer(Buffer.from("new")));
-	      const mobileTrashCountBeforeReplacement = mobileLocalTrash.length;
-	      await mobileFs.replaceFile(noTrashStage, noTrashTarget);
-	      assert.equal(mobileLocalTrash.length, mobileTrashCountBeforeReplacement, "Successful mobile replacement accumulated transaction files in the user-visible Vault trash");
-
-	      const originalJournalWrite = mobileAdapter.write;
-	      const journalWriteTarget = "Replacement/journal-write.bin";
-	      const journalWriteStage = "Replacement/journal-write.bin.tinylocal-8-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(journalWriteTarget, toArrayBuffer(Buffer.from("journal-write-old")));
-	      await mobileAdapter.writeBinary(journalWriteStage, toArrayBuffer(Buffer.from("journal-write-new")));
-	      mobileAdapter.write = async (vaultPath, value) => {
-	        if (isMobileJournalPath(vaultPath)) throw new Error("Injected journal write failure");
-	        await originalJournalWrite(vaultPath, value);
-	      };
-	      await assert.rejects(() => mobileFs.replaceFile(journalWriteStage, journalWriteTarget), /Injected journal write failure/);
-	      mobileAdapter.write = originalJournalWrite;
-	      assert.equal(await mobileAdapter.read(journalWriteTarget), "journal-write-old", "Journal write failure changed the replacement target");
-	      assert(await mobileAdapter.exists(journalWriteStage), "Journal write failure removed the staged file");
-
-	      const journalRemoveTarget = "Replacement/journal-remove.bin";
-	      const journalRemoveStage = "Replacement/journal-remove.bin.tinylocal-9-0123456789abcdef.tmp";
-	      await mobileAdapter.writeBinary(journalRemoveTarget, toArrayBuffer(Buffer.from("journal-remove-old")));
-	      await mobileAdapter.writeBinary(journalRemoveStage, toArrayBuffer(Buffer.from("journal-remove-new")));
-	      mobileAdapter.remove = async (vaultPath) => {
-	        if (String(vaultPath).includes("mobile-replacement-journal-v2-")) {
-	          throw new Error(`Injected mobile journal cleanup failure: ${vaultPath}`);
-	        }
-	        await originalRemoveForReplacementCleanup.call(mobileAdapter, vaultPath);
-	      };
-	      try {
-	        await mobileFs.replaceFile(journalRemoveStage, journalRemoveTarget);
-	      } finally {
-	        mobileAdapter.remove = originalRemoveForReplacementCleanup;
-	      }
-	      assert.equal(await mobileAdapter.read(journalRemoveTarget), "journal-remove-new", "Journal cleanup failure reverted a successful replacement");
-	      const detachedJournalPaths = (await mobileAdapter.list(mobileJournalDir)).files
-	        .filter((filePath) => path.posix.basename(String(filePath)).includes("mobile-replacement-journal-v2-") && String(filePath).includes(".json.delete-"));
-	      assert(detachedJournalPaths.length === 1 && await mobileAdapter.exists(detachedJournalPaths[0]), "Journal cleanup failure did not retain exactly one detached terminal journal");
-	      assert((await listMobileJournalPaths()).length === 0, "Journal cleanup failure restored a terminal journal to the active recovery namespace");
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(await mobileAdapter.exists(detachedJournalPaths[0]), "Startup maintenance destroyed the detached terminal journal after cleanup failed");
-	      assert((await mobileAdapter.list(mobileJournalDir)).files.filter((filePath) => String(filePath).includes(".json.delete-")).length === 1, "Repeated mobile recovery amplified a detached terminal journal");
-
-	      const localDeviceOwner = mockLocalStorage.get("local-image-compress:device-owner-v1");
-	      assert(/^[a-f0-9]{32}$/i.test(localDeviceOwner || ""), "Mobile replacement did not persist a device-local owner identity");
-	      const foreignDeviceOwner = localDeviceOwner === "f".repeat(32) ? "e".repeat(32) : "f".repeat(32);
-	      const sha256Text = (value) => crypto.createHash("sha256").update(value).digest("hex");
-	      let recoveryCaseId = 100;
-	      const createRecoveryState = async ({ ownerId = localDeviceOwner, phase = "detached", expectedTargetText = "old", stagedText = "compressed", targetText = null, rollbackText = null, journalRollbackText = rollbackText } = {}) => {
-	        recoveryCaseId += 1;
-	        const targetPath = `Replacement/matrix-${recoveryCaseId}.bin`;
-	        const stagedPath = `${targetPath}.tinylocal-${recoveryCaseId}-0123456789abcdef.tmp`;
-	        const rollbackPath = `Replacement/.matrix-${recoveryCaseId}.bin.tinylocal-rollback-${recoveryCaseId}-0123456789abcdef0123456789abcdef.tmp`;
-	        if (stagedText !== null) await mobileAdapter.writeBinary(stagedPath, toArrayBuffer(Buffer.from(stagedText)));
-	        if (targetText !== null) await mobileAdapter.writeBinary(targetPath, toArrayBuffer(Buffer.from(targetText)));
-	        if (rollbackText !== null) await mobileAdapter.writeBinary(rollbackPath, toArrayBuffer(Buffer.from(rollbackText)));
-	        const journal = {
-	          ownerId,
-	          transactionId: recoveryCaseId.toString(16).padStart(32, "0"),
-	          stagedPath,
-	          targetPath,
-	          rollbackPath: rollbackText === null ? null : rollbackPath,
-	          stagedSha256: sha256Text("compressed"),
-	          expectedTargetSha256: expectedTargetText === null ? null : sha256Text(expectedTargetText),
-	          rollbackSha256: journalRollbackText === null ? null : sha256Text(journalRollbackText),
-	          phase
-	        };
-	        const journalPath = getMobileJournalPath(journal);
-	        await writeMobileJournal(journal, journalPath);
-	        return { ...journal, journalPath };
-	      };
-	      const removeRecoveryState = async (state) => {
-	        for (const filePath of [state.stagedPath, state.targetPath, state.rollbackPath, state.journalPath]) {
-	          if (filePath && await mobileAdapter.exists(filePath)) await mobileAdapter.remove(filePath);
-	        }
-	      };
-
-	      // Every foreign J/S/T/R subset is read-only. Partial Sync delivery and
-	      // a later journal tombstone may never command this device's filesystem.
-	      for (let mask = 0; mask < 8; mask++) {
-	        const state = await createRecoveryState({
-	          ownerId: foreignDeviceOwner,
-	          phase: ["prepared", "detached", "installed"][mask % 3],
-	          stagedText: (mask & 1) ? "compressed" : null,
-	          targetText: (mask & 2) ? "foreign-current" : null,
-	          rollbackText: (mask & 4) ? "old" : null
-	        });
-	        await mobileFs.recoverInterruptedReplacement();
-	        assert(await mobileAdapter.exists(state.journalPath), `Foreign recovery journal subset ${mask} was consumed`);
-	        assert.equal(await mobileAdapter.exists(state.stagedPath), Boolean(mask & 1), `Foreign staged subset ${mask} was mutated`);
-	        assert.equal(await mobileAdapter.exists(state.targetPath), Boolean(mask & 2), `Foreign target subset ${mask} was mutated`);
-	        assert.equal(Boolean(state.rollbackPath && await mobileAdapter.exists(state.rollbackPath)), Boolean(mask & 4), `Foreign rollback subset ${mask} was mutated`);
-	        await mobileAdapter.remove(state.journalPath);
-	        await mobileFs.recoverInterruptedReplacement();
-	        assert.equal(await mobileAdapter.exists(state.stagedPath), Boolean(mask & 1), `Foreign staged subset ${mask} changed after journal tombstone`);
-	        assert.equal(await mobileAdapter.exists(state.targetPath), Boolean(mask & 2), `Foreign target subset ${mask} changed after journal tombstone`);
-	        assert.equal(Boolean(state.rollbackPath && await mobileAdapter.exists(state.rollbackPath)), Boolean(mask & 4), `Foreign rollback subset ${mask} changed after journal tombstone`);
-	        await removeRecoveryState(state);
-	      }
-
-	      const notStartedState = await createRecoveryState({ phase: "prepared", stagedText: "compressed", targetText: "old" });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(notStartedState.targetPath), "old", "Prepared recovery changed an untouched target");
-	      assert(!await mobileAdapter.exists(notStartedState.stagedPath) && !await mobileAdapter.exists(notStartedState.journalPath), "Prepared recovery did not abort its owned staged artifact");
-	      await removeRecoveryState(notStartedState);
-
-	      const detachedState = await createRecoveryState({ phase: "detached", stagedText: "compressed", targetText: null, rollbackText: "old" });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(detachedState.targetPath), "old", "Detached recovery did not restore the captured target");
-	      assert(!await mobileAdapter.exists(detachedState.stagedPath) && await mobileAdapter.exists(detachedState.rollbackPath) && !await mobileAdapter.exists(detachedState.journalPath), "Detached recovery did not retain only the exact rollback safety copy");
-	      await removeRecoveryState(detachedState);
-
-	      const detachedWithoutStageState = await createRecoveryState({ phase: "detached", stagedText: null, targetText: null, rollbackText: "captured-without-stage" });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(detachedWithoutStageState.targetPath), "captured-without-stage", "Mobile recovery left the canonical target missing when its exact rollback existed without a staged file");
-	      assert(await mobileAdapter.exists(detachedWithoutStageState.rollbackPath) && !await mobileAdapter.exists(detachedWithoutStageState.journalPath), "Mobile detached-without-stage recovery did not retain only its exact rollback safety copy");
-	      await removeRecoveryState(detachedWithoutStageState);
-
-	      const mismatchedRollbackState = await createRecoveryState({
-	        phase: "detached",
-	        stagedText: "compressed",
-	        targetText: null,
-	        rollbackText: "sync-replaced-rollback",
-	        journalRollbackText: "journal-owned-rollback"
-	      });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(!await mobileAdapter.exists(mismatchedRollbackState.targetPath), "Mobile recovery installed a rollback revision that did not match journal.rollbackSha256");
-	      assert.equal(await mobileAdapter.read(mismatchedRollbackState.rollbackPath), "sync-replaced-rollback", "Mobile recovery changed the mismatched rollback bytes");
-	      assert(await mobileAdapter.exists(mismatchedRollbackState.stagedPath) && await mobileAdapter.exists(mismatchedRollbackState.journalPath), "Mobile recovery discarded staged or journal evidence after rollback hash mismatch");
-	      await removeRecoveryState(mismatchedRollbackState);
-
-	      for (const stagedText of [null, "compressed"]) {
-	        const installedState = await createRecoveryState({ phase: "installed", stagedText, targetText: "compressed", rollbackText: "old" });
-	        await mobileFs.recoverInterruptedReplacement();
-	        assert.equal(await mobileAdapter.read(installedState.targetPath), "compressed", "Installed recovery reverted the verified target");
-	        assert(!await mobileAdapter.exists(installedState.stagedPath) && await mobileAdapter.exists(installedState.rollbackPath) && !await mobileAdapter.exists(installedState.journalPath), "Installed recovery did not retain only the exact rollback safety copy");
-	        await removeRecoveryState(installedState);
-	      }
-
-	      const preparedAfterDetachState = await createRecoveryState({
-	        phase: "prepared",
-	        stagedText: "compressed",
-	        targetText: null,
-	        rollbackText: "old",
-	        journalRollbackText: null
-	      });
-	      const installedForeignSidesState = await createRecoveryState({
-	        phase: "installed",
-	        stagedText: "foreign-staged",
-	        targetText: "compressed",
-	        rollbackText: "foreign-rollback",
-	        journalRollbackText: "old"
-	      });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(preparedAfterDetachState.targetPath), "old", "Prepared-after-detach mobile recovery left the canonical target missing");
-	      assert(!await mobileAdapter.exists(preparedAfterDetachState.stagedPath) && await mobileAdapter.exists(preparedAfterDetachState.rollbackPath) && !await mobileAdapter.exists(preparedAfterDetachState.journalPath), "Prepared-after-detach mobile recovery retained active metadata or lost rollback safety");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.targetPath), "compressed", "Installed mobile terminal recovery changed the verified target");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.stagedPath), "foreign-staged", "Installed mobile terminal recovery changed the foreign staged artifact");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.rollbackPath), "foreign-rollback", "Installed mobile terminal recovery changed the foreign rollback artifact");
-	      assert(!await mobileAdapter.exists(installedForeignSidesState.journalPath), "Installed mobile terminal recovery retained its active journal");
-	      await mobileFs.recoverInterruptedReplacement();
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.stagedPath), "foreign-staged", "Repeated mobile recovery changed the foreign staged artifact");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.rollbackPath), "foreign-rollback", "Repeated mobile recovery changed the foreign rollback artifact");
-	      const afterPreparedStage = `${preparedAfterDetachState.targetPath}.tinylocal-1900000000000-${"1".repeat(32)}.tmp`;
-	      await mobileAdapter.writeBinary(afterPreparedStage, toArrayBuffer(Buffer.from("after-prepared-detach")));
-	      await mobileFs.replaceFile(afterPreparedStage, preparedAfterDetachState.targetPath, {
-	        expectedTargetSha256: sha256Text("old"),
-	        expectedStagedSha256: sha256Text("after-prepared-detach")
-	      });
-	      assert.equal(await mobileAdapter.read(preparedAfterDetachState.targetPath), "after-prepared-detach", "Prepared-after-detach recovery blocked the next mobile replacement");
-	      const afterForeignSidesStage = `${installedForeignSidesState.targetPath}.tinylocal-1900000000000-${"2".repeat(32)}.tmp`;
-	      await mobileAdapter.writeBinary(afterForeignSidesStage, toArrayBuffer(Buffer.from("after-foreign-sides")));
-	      await mobileFs.replaceFile(afterForeignSidesStage, installedForeignSidesState.targetPath, {
-	        expectedTargetSha256: sha256Text("compressed"),
-	        expectedStagedSha256: sha256Text("after-foreign-sides")
-	      });
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.targetPath), "after-foreign-sides", "Installed terminal recovery blocked the next mobile replacement");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.stagedPath), "foreign-staged", "Later mobile replacement changed the retained foreign staged artifact");
-	      assert.equal(await mobileAdapter.read(installedForeignSidesState.rollbackPath), "foreign-rollback", "Later mobile replacement changed the retained foreign rollback artifact");
-	      await removeRecoveryState(preparedAfterDetachState);
-	      await removeRecoveryState(installedForeignSidesState);
-
-	      const capturedConcurrentState = await createRecoveryState({ phase: "detached", stagedText: "compressed", targetText: null, rollbackText: "concurrent-before-capture" });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(capturedConcurrentState.targetPath), "concurrent-before-capture", "Recovery deleted the concurrent version captured in rollback");
-	      assert(!await mobileAdapter.exists(capturedConcurrentState.journalPath), "Recovered concurrent capture left its journal");
-	      await removeRecoveryState(capturedConcurrentState);
-
-	      const restoredExpectedState = await createRecoveryState({ phase: "detached", stagedText: null, targetText: "old", rollbackText: "old" });
-	      const concurrentCreateState = await createRecoveryState({ phase: "detached", expectedTargetText: null, stagedText: "compressed", targetText: "concurrent-create", rollbackText: null });
-	      const conflictState = await createRecoveryState({ phase: "detached", stagedText: null, targetText: "concurrent-after-install", rollbackText: "old" });
-	      const independentState = await createRecoveryState({ phase: "installed", stagedText: null, targetText: "compressed", rollbackText: "old" });
-	      const detachedMobileJournalCountBeforeStaleRecovery = (await mobileAdapter.list(mobileJournalDir)).files
-	        .filter((filePath) => String(filePath).includes(".json.delete-")).length;
-	      mobileAdapter.remove = async (vaultPath) => {
-	        if (String(vaultPath).startsWith(`${conflictState.journalPath}.delete-`)) {
-	          throw new Error(`Injected stale mobile journal cleanup failure: ${vaultPath}`);
-	        }
-	        await originalRemoveForReplacementCleanup.call(mobileAdapter, vaultPath);
-	      };
-	      try {
-	        await mobileFs.recoverInterruptedReplacement();
-	      } finally {
-	        mobileAdapter.remove = originalRemoveForReplacementCleanup;
-	      }
-	      assert.equal(await mobileAdapter.read(restoredExpectedState.targetPath), "old", "Mobile terminal recovery changed an already restored expected target");
-	      assert(await mobileAdapter.exists(restoredExpectedState.rollbackPath) && !await mobileAdapter.exists(restoredExpectedState.journalPath), "Mobile terminal recovery discarded the restored target's exact rollback copy or kept its active journal");
-	      assert.equal(await mobileAdapter.read(concurrentCreateState.targetPath), "concurrent-create", "Mobile create-race recovery overwrote the concurrent target");
-	      assert(await mobileAdapter.exists(concurrentCreateState.stagedPath) && !await mobileAdapter.exists(concurrentCreateState.journalPath), "Mobile create-race recovery discarded staged safety evidence or kept its active journal");
-	      assert.equal(await mobileAdapter.read(conflictState.targetPath), "concurrent-after-install", "Stale mobile recovery overwrote the newer target");
-	      assert(await mobileAdapter.exists(conflictState.rollbackPath), "Stale mobile recovery discarded the exact rollback safety copy");
-	      assert(!await mobileAdapter.exists(conflictState.journalPath), "Stale mobile journal remained in the active recovery namespace");
-	      assert(await mobileAdapter.exists(independentState.rollbackPath) && !await mobileAdapter.exists(independentState.journalPath), "One unresolved journal blocked or over-cleaned an independent recovery");
-	      const detachedConflictJournalPaths = (await mobileAdapter.list(mobileJournalDir)).files
-	        .filter((filePath) => String(filePath).startsWith(`${conflictState.journalPath}.delete-`));
-	      assert(detachedConflictJournalPaths.length === 1, "Mobile stale-journal cleanup failure did not retain exactly one detached terminal journal");
-	      await mobileFs.recoverInterruptedReplacement();
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(
-	        (await mobileAdapter.list(mobileJournalDir)).files.filter((filePath) => String(filePath).includes(".json.delete-")).length === detachedMobileJournalCountBeforeStaleRecovery + 1,
-	        "Repeated mobile recovery amplified a detached stale journal"
-	      );
-	      const blockedStage = `${conflictState.targetPath}.tinylocal-999-0123456789abcdef.tmp`;
-	      await mobileAdapter.writeBinary(blockedStage, toArrayBuffer(Buffer.from("blocked")));
-	      await mobileFs.replaceFile(blockedStage, conflictState.targetPath);
-	      assert.equal(await mobileAdapter.read(conflictState.targetPath), "blocked", "Stale mobile journal still blocked a later replacement");
-	      assert(!await mobileAdapter.exists(blockedStage), "Successful mobile replacement retained its staged file");
-	      assert(await mobileAdapter.exists(conflictState.rollbackPath), "Later mobile replacement removed the retained old safety copy");
-	      const restoredExpectedStage = `${restoredExpectedState.targetPath}.tinylocal-998-fedcba9876543210.tmp`;
-	      await mobileAdapter.writeBinary(restoredExpectedStage, toArrayBuffer(Buffer.from("after-restored-target")));
-	      await mobileFs.replaceFile(restoredExpectedStage, restoredExpectedState.targetPath);
-	      assert.equal(await mobileAdapter.read(restoredExpectedState.targetPath), "after-restored-target", "Restored-target journal still blocked a later mobile replacement");
-	      assert(await mobileAdapter.exists(restoredExpectedState.rollbackPath), "Later mobile replacement removed the restored target's retained safety copy");
-	      await mobileFs.replaceFile(concurrentCreateState.stagedPath, concurrentCreateState.targetPath);
-	      assert.equal(await mobileAdapter.read(concurrentCreateState.targetPath), "compressed", "Create-race journal still blocked a later mobile replacement");
-	      assert(!await mobileAdapter.exists(concurrentCreateState.stagedPath), "Later mobile create-race replacement retained its staged file");
-	      await removeRecoveryState(restoredExpectedState);
-	      await removeRecoveryState(concurrentCreateState);
-	      await removeRecoveryState(conflictState);
-	      await removeRecoveryState(independentState);
-
-	      const missingAbortState = await createRecoveryState({ phase: "prepared", expectedTargetText: null, stagedText: "compressed", targetText: null, rollbackText: null });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(!await mobileAdapter.exists(missingAbortState.stagedPath) && !await mobileAdapter.exists(missingAbortState.journalPath), "Missing-target prepared recovery did not abort its owned staged file");
-	      await removeRecoveryState(missingAbortState);
-	      const missingInstalledState = await createRecoveryState({ phase: "installed", expectedTargetText: null, stagedText: null, targetText: "compressed", rollbackText: null });
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert(!await mobileAdapter.exists(missingInstalledState.journalPath) && await mobileAdapter.exists(missingInstalledState.targetPath), "Missing-target installed recovery did not reach terminal state");
-	      await removeRecoveryState(missingInstalledState);
-
-	      const invalidState = await createRecoveryState({ phase: "detached", stagedText: "compressed", targetText: "keep-invalid-target", rollbackText: "old" });
-	      await mobileAdapter.process(invalidState.journalPath, (current) => current.replace(/"checksum":"[a-f0-9]+"/i, '"checksum":"invalid"'));
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(invalidState.targetPath), "keep-invalid-target", "Invalid journal changed its target");
-	      assert(await mobileAdapter.exists(invalidState.journalPath), "Invalid journal was renamed or deleted without trusted ownership");
-	      await removeRecoveryState(invalidState);
-
-	      const legacyPayload = {
-	        version: 1,
-	        stagedPath: "Replacement/legacy.bin.tinylocal-1-0123456789abcdef.tmp",
-	        targetPath: "Replacement/legacy.bin",
-	        rollbackPath: null,
-	        phase: "prepared"
-	      };
-	      await mobileAdapter.writeBinary(legacyPayload.targetPath, toArrayBuffer(Buffer.from("legacy-current")));
-	      await mobileAdapter.write(mobileLegacyJournalPath, JSON.stringify({ ...legacyPayload, checksum: sha256Text(JSON.stringify(legacyPayload)) }));
-	      await mobileFs.recoverInterruptedReplacement();
-	      assert.equal(await mobileAdapter.read(legacyPayload.targetPath), "legacy-current", "Unowned v1 journal changed an existing target");
-	      assert(await mobileAdapter.exists(mobileLegacyJournalPath), "Unowned v1 journal was automatically consumed");
-	      await mobileAdapter.remove(mobileLegacyJournalPath);
-	      await mobileAdapter.remove(legacyPayload.targetPath);
-
-	      await mobileAdapter.writeBinary("Migration/source-file.bin", toArrayBuffer(Buffer.from("migration-file")));
-	      await mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/source-file.bin", "Migration/dest-file.bin");
-	      assert(!await mobileAdapter.exists("Migration/source-file.bin") && await mobileAdapter.exists("Migration/dest-file.bin"), "Mobile file migration did not copy, verify and remove the file source");
-
-	      const migrationRaceSource = "Migration/race-source.bin";
-	      const migrationRaceDest = "Migration/race-dest.bin";
-	      await mobileAdapter.writeBinary(migrationRaceSource, toArrayBuffer(Buffer.from("same-version")));
-	      await mobileAdapter.writeBinary(migrationRaceDest, toArrayBuffer(Buffer.from("same-version")));
-	      const originalMoveFileToUniqueSibling = mobileFs.moveFileToUniqueSibling;
-	      let migrationRaceQuarantine = null;
-	      mobileFs.moveFileToUniqueSibling = async (sourcePath, options) => {
-	        migrationRaceQuarantine = await originalMoveFileToUniqueSibling.call(mobileFs, sourcePath, options);
-	        await mobileAdapter.writeBinary(sourcePath, toArrayBuffer(Buffer.from("new-sync-version")));
-	        return migrationRaceQuarantine;
-	      };
-	      try {
-	        await mobilePlugin.migrationRunner.mergeMigrationItem(migrationRaceSource, migrationRaceDest);
-	      } finally {
-	        mobileFs.moveFileToUniqueSibling = originalMoveFileToUniqueSibling;
-	      }
-	      assert.equal(await mobileAdapter.read(migrationRaceSource), "new-sync-version", "Migration deleted a source version written after quarantine");
-	      assert.equal(await mobileAdapter.read(migrationRaceDest), "same-version", "Migration changed an already verified destination during source quarantine");
-	      assert(migrationRaceQuarantine && await mobileAdapter.exists(migrationRaceQuarantine), "Migration discarded the exact isolated source safety copy");
-	      assert.equal(await mobileAdapter.read(migrationRaceQuarantine), "same-version", "Migration quarantine did not preserve the isolated source revision");
-	      assert(
-	        (await mobileAdapter.list(mobileJournalDir)).files.some((journalPath) => path.posix.basename(journalPath).startsWith("migration-quarantine-v1-")),
-	        "Migration race did not retain its recovery journal"
-	      );
-
-	      const migrationMismatchSource = "Migration/mismatch-source.bin";
-	      const migrationMismatchDest = "Migration/mismatch-dest.bin";
-	      await mobileAdapter.writeBinary(migrationMismatchSource, toArrayBuffer(Buffer.from("source-version")));
-	      await mobileAdapter.writeBinary(migrationMismatchDest, toArrayBuffer(Buffer.from("target-version")));
-	      let migrationMismatchQuarantine = null;
-	      mobileFs.moveFileToUniqueSibling = async (sourcePath, options) => {
-	        migrationMismatchQuarantine = await originalMoveFileToUniqueSibling.call(mobileFs, sourcePath, options);
-	        return migrationMismatchQuarantine;
-	      };
-	      try {
-	        await assert.rejects(() => mobilePlugin.migrationRunner.mergeMigrationItem(migrationMismatchSource, migrationMismatchDest), /source retained at/);
-	      } finally {
-	        mobileFs.moveFileToUniqueSibling = originalMoveFileToUniqueSibling;
-	      }
-	      assert(migrationMismatchQuarantine && await mobileAdapter.exists(migrationMismatchQuarantine), "Migration mismatch discarded its verified quarantine fallback");
-	      assert.equal(await mobileAdapter.read(migrationMismatchSource), "source-version", "Migration mismatch did not restore the isolated source bytes to the original path");
-	      assert.equal(await mobileAdapter.read(migrationMismatchDest), "target-version", "Migration mismatch overwrote the destination");
-	      assert((await mobileAdapter.list(mobileJournalDir)).files.some((journalPath) => path.posix.basename(journalPath).startsWith("migration-quarantine-v1-")), "Migration mismatch did not retain its recovery journal");
-
-	      const migrationCollisionSource = "Migration/collision-source.bin";
-	      const migrationCollisionDest = "Migration/collision-dest.bin";
-	      await mobileAdapter.writeBinary(migrationCollisionSource, toArrayBuffer(Buffer.from("collision")));
-	      await mobileAdapter.writeBinary(migrationCollisionDest, toArrayBuffer(Buffer.from("collision")));
-	      const originalMkdirForMigrationCollision = mobileAdapter.mkdir;
-	      let migrationCollisionDir = null;
-	      mobileAdapter.mkdir = async (vaultPath) => {
-	        if (!migrationCollisionDir && String(vaultPath).includes(".tinylocal-quarantine-")) {
-	          migrationCollisionDir = String(vaultPath);
-	          await originalMkdirForMigrationCollision(vaultPath);
-	          throw new Error("Injected quarantine directory collision");
-	        }
-	        await originalMkdirForMigrationCollision(vaultPath);
-	      };
-	      try {
-	        await mobilePlugin.migrationRunner.mergeMigrationItem(migrationCollisionSource, migrationCollisionDest);
-	      } finally {
-	        mobileAdapter.mkdir = originalMkdirForMigrationCollision;
-	      }
-	      assert(migrationCollisionDir && await mobileAdapter.exists(migrationCollisionDir), "Migration quarantine collision was not retried with a different owned directory");
-	      await mobileAdapter.rmdir(migrationCollisionDir, false);
-
-	      const migrationAfterEffectSource = "Migration/after-effect-source.bin";
-	      const migrationAfterEffectDest = "Migration/after-effect-dest.bin";
-	      await mobileAdapter.writeBinary(migrationAfterEffectSource, toArrayBuffer(Buffer.from("after-effect")));
-	      await mobileAdapter.writeBinary(migrationAfterEffectDest, toArrayBuffer(Buffer.from("after-effect")));
-	      mobileRenameFailure = (fromPath, toPath) => fromPath === migrationAfterEffectSource && toPath.includes(".tinylocal-quarantine-") ? "after" : null;
-	      await mobilePlugin.migrationRunner.mergeMigrationItem(migrationAfterEffectSource, migrationAfterEffectDest);
-	      mobileRenameFailure = null;
-	      assert(!await mobileAdapter.exists(migrationAfterEffectSource), "Migration rejected a quarantine rename that had already landed");
-
-	      await mobileAdapter.writeBinary("Migration/source-dir/nested.bin", toArrayBuffer(Buffer.from("migration-dir")));
-	      await mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/source-dir", "Migration/dest-dir");
-	      assert(await mobileAdapter.exists("Migration/dest-dir/nested.bin"), "Mobile directory migration did not publish the verified destination child");
-	      assert(!await mobileAdapter.exists("Migration/source-dir/nested.bin"), "Mobile directory migration left the canonical source child in place");
-	      if (await mobileAdapter.exists("Migration/source-dir")) {
-	        const retainedSourceListing = await mobileAdapter.list("Migration/source-dir");
-	        assert(
-	          retainedSourceListing.files.length === 0
-	            && retainedSourceListing.folders.length > 0
-	            && retainedSourceListing.folders.every((folderPath) => path.posix.basename(folderPath).startsWith(".tinylocal-quarantine-")),
-	          "Mobile directory migration left non-recovery content at the source"
-	        );
-	      }
-	      await mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/source-dir", "Migration/dest-dir");
-	      const repeatedDestinationListing = await mobileAdapter.list("Migration/dest-dir");
-	      assert(
-	        repeatedDestinationListing.folders.every((folderPath) => !path.posix.basename(folderPath).startsWith(".tinylocal-quarantine-")),
-	        "Repeated mobile migration copied a retained recovery directory into the destination"
-	      );
-	      await mobileAdapter.writeBinary("Migration/late-source/base.bin", toArrayBuffer(Buffer.from("base")));
-	      const originalVerifyMigrationForLateChild = mobilePlugin.migrationRunner.verifyMigrationItem;
-	      let lateChildInjected = false;
-	      mobilePlugin.migrationRunner.verifyMigrationItem = async (...args) => {
-	        await originalVerifyMigrationForLateChild.apply(mobilePlugin.migrationRunner, args);
-	        if (!lateChildInjected && args[0] === "Migration/late-source") {
-	          lateChildInjected = true;
-	          await mobileAdapter.writeBinary("Migration/late-source/late.bin", toArrayBuffer(Buffer.from("late")));
-	        }
-	      };
-	      await mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/late-source", "Migration/late-dest");
-	      mobilePlugin.migrationRunner.verifyMigrationItem = originalVerifyMigrationForLateChild;
-	      assert(lateChildInjected && await mobileAdapter.exists("Migration/late-dest/late.bin"), "Migration reconciliation lost a child added after verification");
-	      fs.mkdirSync(path.dirname(resolveMobilePath("Migration/oversized.bin")), { recursive: true });
-	      fs.writeFileSync(resolveMobilePath("Migration/oversized.bin"), Buffer.alloc(25 * 1024 * 1024 + 1));
-	      await assert.rejects(() => mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/oversized.bin", "Migration/oversized-dest.bin"), /exceeds the mobile maintenance limit/);
-	      assert(await mobileAdapter.exists("Migration/oversized.bin") && !await mobileAdapter.exists("Migration/oversized-dest.bin"), "Oversized mobile migration created a partial destination or removed its source");
-	      await mobileAdapter.writeBinary("Migration/failing-source.bin", toArrayBuffer(Buffer.from("preserve-me")));
-	      const originalCreateBinaryForMigrationFailure = mobileApp.vault.createBinary;
-	      mobileApp.vault.createBinary = async (filePath, data) => {
-	        if (String(filePath) === "Migration/failing-dest.bin") {
-	          throw new Error(`Injected mobile copy failure: ${filePath}`);
-	        }
-	        return await originalCreateBinaryForMigrationFailure.call(mobileApp.vault, filePath, data);
-	      };
-	      try {
-	        await assert.rejects(() => mobilePlugin.migrationRunner.moveOrCopyMigrationItem("Migration/failing-source.bin", "Migration/failing-dest.bin"), /Injected mobile copy failure/);
-	      } finally {
-	        mobileApp.vault.createBinary = originalCreateBinaryForMigrationFailure;
-	      }
-	      assert(await mobileAdapter.exists("Migration/failing-source.bin"), "Failed mobile migration removed its source");
-
-	      const oversizedMobilePath = "Images/mobile-oversized.jpg";
-	      fs.mkdirSync(path.dirname(resolveMobilePath(oversizedMobilePath)), { recursive: true });
-	      fs.writeFileSync(resolveMobilePath(oversizedMobilePath), Buffer.alloc(25 * 1024 * 1024 + 1));
-	      const oversizedMobileStat = await mobileAdapter.stat(oversizedMobilePath);
-	      const oversizedMobileFile = Object.assign(new MobileObsidianMock.TFile(), createMockFile(oversizedMobilePath, oversizedMobileStat.size, oversizedMobileStat.mtime));
-	      mobileFiles.push(oversizedMobileFile);
-	      const readsBeforeOversized = mobileReadBinaryCalls;
-	      let oversizedWasmCalls = 0;
-	      const originalEnsureWasmReadyForOversized = mobilePlugin.compressor.ensureWasmReady;
-	      mobilePlugin.compressor.ensureWasmReady = async () => {
-	        oversizedWasmCalls += 1;
-	        throw new Error("Oversized mobile input must not initialize WASM");
-	      };
-	      const oversizedMobileResult = await mobilePlugin.compressor.compress(oversizedMobileFile, mobilePlugin.settings);
-	      mobilePlugin.compressor.ensureWasmReady = originalEnsureWasmReadyForOversized;
-	      assert(oversizedMobileResult.skipReason === "too_large", "Mobile oversized input did not use the safety skip");
-	      await mobilePlugin.cache.addSkippedEntry(oversizedMobilePath, "too_large", mobilePlugin.getCompressionSettingsKey(oversizedMobileFile, "too_large"));
-	      assert(mobileReadBinaryCalls === readsBeforeOversized && oversizedWasmCalls === 0, "Mobile too_large persistence read bytes or initialized WASM");
-	      const oversizedCacheEntry = Object.values(mobilePlugin.cache.cacheData.entries).find((entry) => entry.path === oversizedMobilePath);
-	      assert(!oversizedCacheEntry, "Mobile too_large entry was cached without a content identity");
-	      await assert.rejects(() => mobilePlugin.getPlatformPorts().hash.fileSha256Hex(oversizedMobilePath), /exceeds the mobile 25 MB maintenance limit/);
-	      assert(mobileReadBinaryCalls === readsBeforeOversized, "Mobile oversized maintenance hash read the file before rejecting it");
-
-	      const mobileInputBytes = createValidJpegBytes(64 * 1024);
-      await mobileAdapter.writeBinary("Images/mobile.jpg", cloneArrayBuffer(mobileInputBytes));
-      const mobileInputStat = await mobileAdapter.stat("Images/mobile.jpg");
-      const mobileImage = Object.assign(new MobileObsidianMock.TFile(), createMockFile("Images/mobile.jpg", mobileInputStat.size, mobileInputStat.mtime));
-      mobileFiles.push(mobileImage);
-      const mobileValidation = await mobilePlugin.validateFileForCompression(mobileImage);
-      assert(mobileValidation.valid === true, `Mobile validation rejected the fixture: ${JSON.stringify(mobileValidation)}`);
-	      await mobilePlugin.compressFile(mobileImage);
-	      assert(await mobileAdapter.exists("Compressed/Images/mobile.jpg"), "Mobile compression did not write the staged output through the adapter");
-	      const mobileOutputStat = await mobileAdapter.stat("Compressed/Images/mobile.jpg");
-	      assert(mobileOutputStat.size < mobileInputStat.size, "Mobile compression output is not smaller than the input");
-	      const mobileOutputBeforeFailedReplace = Buffer.from(new Uint8Array(await mobileAdapter.readBinary("Compressed/Images/mobile.jpg")));
-	      mobileRenameFailure = (fromPath, toPath) => fromPath.includes("Compressed/Images/mobile.jpg.tinylocal-") && toPath === "Compressed/Images/mobile.jpg" ? "before" : null;
-	      const failedRepeatedMobileResult = await mobilePlugin.compressor.compress(mobileImage, mobilePlugin.settings);
-	      mobileRenameFailure = null;
-	      const mobileOutputAfterFailedReplace = Buffer.from(new Uint8Array(await mobileAdapter.readBinary("Compressed/Images/mobile.jpg")));
-	      assert(mobileOutputAfterFailedReplace.equals(mobileOutputBeforeFailedReplace), "Interrupted repeated mobile compression did not preserve the previous output bytes");
-	      assert(typeof failedRepeatedMobileResult.success === "boolean", "Interrupted repeated mobile compression returned an invalid result");
-	      const repeatedMobileResult = await mobilePlugin.compressor.compress(mobileImage, mobilePlugin.settings);
-	      assert(repeatedMobileResult.success === true && await mobileAdapter.exists("Compressed/Images/mobile.jpg"), "Repeated mobile compression could not replace an existing output");
-	      await mobilePlugin.handleSuccessfulCompression(mobileImage, repeatedMobileResult);
-	      await mobilePlugin.cache.flushPendingCacheSave();
-
-      const mobileEntryPair = Object.entries(mobilePlugin.cache.cacheData.entries).find(([, entry]) => entry.path === "Images/mobile.jpg");
-      assert(mobileEntryPair, "Mobile compression did not record a cache entry");
-      const [mobileCacheKey, mobileEntry] = mobileEntryPair;
-      const expectedMobileMd5 = crypto.createHash("md5").update(new Uint8Array(mobileInputBytes)).digest("hex");
-      assert.equal(mobileEntry.md5, expectedMobileMd5, "Mobile js-md5 fingerprint diverged from Node crypto");
-      const expectedMobileFingerprint = `images/mobile.jpg\n${expectedMobileMd5}\n${Math.round(mobileInputStat.mtime)}`;
-      const expectedMobileKey = `v2:${crypto.createHash("sha256").update(expectedMobileFingerprint).digest("hex")}`;
-      assert.equal(mobileCacheKey, expectedMobileKey, "Mobile cache key diverged from desktop crypto parity");
-
-	      const mobileMoveRecord = {
-        compressedPath: "Compressed/Images/mobile.jpg",
-        relativePath: "Images/mobile.jpg",
-        name: "mobile.jpg",
-	        size: mobileOutputStat.size
-	      };
-	      const secondMobileInput = createValidJpegBytes(48 * 1024);
-	      const secondMobileOutput = createValidEncodedOutput("jpeg");
-	      await mobileAdapter.writeBinary("Images/mobile-second.jpg", cloneArrayBuffer(secondMobileInput));
-	      await mobileAdapter.writeBinary("Compressed/Images/mobile-second.jpg", secondMobileOutput);
-	      const secondMobileInputStat = await mobileAdapter.stat("Images/mobile-second.jpg");
-	      const secondMobileOutputStat = await mobileAdapter.stat("Compressed/Images/mobile-second.jpg");
-	      mobileFiles.push(Object.assign(new MobileObsidianMock.TFile(), createMockFile("Images/mobile-second.jpg", secondMobileInputStat.size, secondMobileInputStat.mtime)));
-	      const secondMobileMd5 = crypto.createHash("md5").update(new Uint8Array(secondMobileInput)).digest("hex");
-	      const secondMobileKey = mobilePlugin.cache.buildCacheKey("Images/mobile-second.jpg", secondMobileMd5, secondMobileInputStat.mtime);
-	      mobilePlugin.cache.cacheData.entries[secondMobileKey] = {
-	        path: "Images/mobile-second.jpg",
-	        md5: secondMobileMd5,
-	        mtime: secondMobileInputStat.mtime,
-	        timestamp: Date.now(),
-	        sourceMtime: secondMobileInputStat.mtime,
-	        sourceSize: secondMobileInputStat.size,
-	        sourceSha256: await mobilePlugin.getPlatformPorts().hash.fileSha256Hex("Images/mobile-second.jpg"),
-	        state: "pending_move",
-	        outputPath: "Compressed/Images/mobile-second.jpg",
-	        outputMtime: secondMobileOutputStat.mtime,
-	        outputSize: secondMobileOutputStat.size,
-	        outputSha256: await mobilePlugin.getPlatformPorts().hash.fileSha256Hex("Compressed/Images/mobile-second.jpg")
-	      };
-	      const secondMobileMoveRecord = {
-	        compressedPath: "Compressed/Images/mobile-second.jpg",
-	        relativePath: "Images/mobile-second.jpg",
-	        name: "mobile-second.jpg",
-	        size: secondMobileOutputStat.size
-	      };
-	      mobilePeakBytesInFlight = 0;
-	      assert(mobilePlugin.moveService.getIOConcurrency() === 1, "Mobile move I/O concurrency is not serialized");
-      const originalMobileMoveStat = mobileAdapter.stat.bind(mobileAdapter);
-      let staleCompressedStatReads = 0;
-      let staleStagedStatReads = 0;
-      mobileAdapter.stat = async (vaultPath) => {
-        const stat = await originalMobileMoveStat(vaultPath);
-        if (stat?.type === "file" && String(vaultPath) === "Compressed/Images/mobile.jpg") {
-          staleCompressedStatReads++;
-          return { ...stat, size: 0 };
-        }
-        if (stat?.type === "file" && String(vaultPath).includes(".tinylocal-") && String(vaultPath).endsWith(".tmp")) {
-          staleStagedStatReads++;
-          return { ...stat, size: 0 };
-        }
-        return stat;
-      };
-      try {
-        assert(
-          await mobilePlugin.cache.isFileAlreadyProcessed(mobileImage),
-          "Mobile pending cache proof rejected exact output bytes because compressed size metadata lagged"
-        );
-        const mobileBackupResult = await mobilePlugin.moveService.createBackupBeforeMove([mobileMoveRecord, secondMobileMoveRecord]);
-        assert(mobileBackupResult.files.length === 2, `Mobile move backup preflight failed: ${mobileMoveRecord.moveSkipReason || secondMobileMoveRecord.moveSkipReason || mobileBackupResult.errorCount}`);
-        assert(mobilePeakBytesInFlight <= mobileInputStat.size, `Mobile move preflight exceeded one-file buffered reads: peak=${mobilePeakBytesInFlight}, file=${mobileInputStat.size}`);
-        await mobilePlugin.moveService.moveSingleFile(mobileBackupResult.files[0]);
-      } finally {
-        mobileAdapter.stat = originalMobileMoveStat;
-      }
-      assert(staleCompressedStatReads > 0, "Mobile move preflight did not exercise stale compressed-output size metadata");
-      assert(staleStagedStatReads > 0, "Mobile move did not exercise stale staged-file size metadata");
-      assert(!mobileMoveRecord.moveSkipReason, `Mobile move was skipped: ${mobileMoveRecord.moveSkipReason}`);
-      assert((await mobileAdapter.stat("Images/mobile.jpg")).size === mobileOutputStat.size, "Mobile move did not replace the original with compressed bytes");
-      assert(!await mobileAdapter.exists("Compressed/Images/mobile.jpg"), "Mobile move left the compressed output behind");
-      const staleMovedFile = Object.assign(new MobileObsidianMock.TFile(), createMockFile("Images/mobile.jpg", 0, mobileInputStat.mtime));
-      assert(
-        await mobilePlugin.cache.isFileAlreadyProcessed(staleMovedFile),
-        "Mobile moved cache proof rejected exact installed bytes because TFile metadata lagged"
-      );
-      const mobileBackupRoots = (await mobileAdapter.list(".local-image-compress/backups/originals")).folders;
-      assert(mobileBackupRoots.length === 1, "Mobile move did not create exactly one originals backup");
-      assert(
-        await mobileAdapter.exists(`${mobileBackupRoots[0]}/originals/Images/mobile.jpg`),
-        "Mobile originals backup is missing the backed-up file"
-      );
-
-      const mobileCacheBackupDir = ".local-image-compress/backups/cache";
-      const mobileRestoreBackupName = "tinyLocal-cache-backup-2026-01-01T00-00-00-000.json";
-      const mobileRestoreBackupPath = `${mobileCacheBackupDir}/${mobileRestoreBackupName}`;
-      const cacheBeforeMobileRestore = await mobileAdapter.read(mobileCachePath);
-      const cachePathsBeforeMobileRestore = Object.values(JSON.parse(cacheBeforeMobileRestore).entries).map((entry) => entry.path).sort();
-      const restoredPath = "Images/mobile-restored.png";
-      const restoredTimestamp = 303;
-      const restoredKey = mobilePlugin.cache.buildCacheKey(restoredPath, "", restoredTimestamp);
-      const restoredPayload = JSON.stringify({
-        entries: { [restoredKey]: concurrentEntry(restoredPath, restoredTimestamp) },
-        version: "2.0.0"
-      });
-      const backupNamesBeforeRestore = new Set(await mobilePlugin.cache.getAvailableBackups());
-      await mobileAdapter.write(mobileRestoreBackupPath, restoredPayload);
-      const mobileRestoreResult = await mobilePlugin.cache.restoreFromBackup(mobileRestoreBackupName);
-      assert(mobileRestoreResult === true, "Mobile restore did not apply a validated adapter backup");
-      const restoredDiskCache = JSON.parse(await mobileAdapter.read(mobileCachePath));
-      assert(Object.values(restoredDiskCache.entries).some((entry) => entry.path === restoredPath), "Mobile restore did not update the disk cache");
-      assert(mobilePlugin.cache.getEntriesForPath(restoredPath).length === 1, "Mobile restore did not update the in-memory cache");
-
-      const backupNamesAfterRestore = await mobilePlugin.cache.getAvailableBackups();
-      const newSafetyBackupNames = backupNamesAfterRestore.filter((name) => name !== mobileRestoreBackupName && !backupNamesBeforeRestore.has(name));
-      let safetyBackupName = null;
-      for (const backupName of newSafetyBackupNames) {
-        const candidate = JSON.parse(await mobileAdapter.read(`${mobileCacheBackupDir}/${backupName}`));
-        const candidatePaths = Object.values(candidate.entries || {}).map((entry) => entry.path).sort();
-        if (JSON.stringify(candidatePaths) === JSON.stringify(cachePathsBeforeMobileRestore)) {
-          safetyBackupName = backupName;
-          break;
-        }
-      }
-      assert(safetyBackupName, "Mobile restore did not create a verified safety backup of the previous cache");
-      assert(await mobilePlugin.cache.restoreFromBackup(safetyBackupName), "Mobile safety backup could not be restored in reverse");
-      const reverseRestoredPaths = Object.values(JSON.parse(await mobileAdapter.read(mobileCachePath)).entries).map((entry) => entry.path).sort();
-      assert.deepEqual(reverseRestoredPaths, cachePathsBeforeMobileRestore, "Reverse mobile restore did not reproduce the pre-restore cache");
-
-      const cacheBeforeFailedRestores = await mobileAdapter.read(mobileCachePath);
-      const memoryBeforeFailedRestores = JSON.stringify(mobilePlugin.cache.cacheData);
-      const mobileRestoreErrors = [];
-      console.error = (...args) => {
-        mobileRestoreErrors.push(args.map((value) => String(value)).join(" "));
-      };
-      try {
-        const malformedBackupName = "tinyLocal-cache-backup-2026-01-02T00-00-00-000.json";
-        await mobileAdapter.write(`${mobileCacheBackupDir}/${malformedBackupName}`, JSON.stringify({ entries: [], version: "2.0.0" }));
-        assert(!await mobilePlugin.cache.restoreFromBackup(malformedBackupName), "Mobile restore accepted an invalid cache schema");
-        assert.equal(await mobileAdapter.read(mobileCachePath), cacheBeforeFailedRestores, "Invalid mobile restore changed the disk cache");
-        assert.equal(JSON.stringify(mobilePlugin.cache.cacheData), memoryBeforeFailedRestores, "Invalid mobile restore changed the in-memory cache");
-
-        const safetyFailureBackupName = "tinyLocal-cache-backup-2026-01-03T00-00-00-000.json";
-        await mobileAdapter.write(`${mobileCacheBackupDir}/${safetyFailureBackupName}`, restoredPayload);
-	        const createBinaryBeforeSafetyFailure = mobileApp.vault.createBinary;
-	        mobileApp.vault.createBinary = async (filePath, data) => {
-	          if (String(filePath).startsWith(`${mobileCacheBackupDir}/tinyLocal-cache-backup-`)) {
-	            throw new Error("Injected required safety-backup failure");
-	          }
-	          return await createBinaryBeforeSafetyFailure.call(mobileApp.vault, filePath, data);
-	        };
-	        try {
-	          assert(!await mobilePlugin.cache.restoreFromBackup(safetyFailureBackupName), "Mobile restore continued without its required safety backup");
-	        } finally {
-	          mobileApp.vault.createBinary = createBinaryBeforeSafetyFailure;
-	        }
-        assert.equal(await mobileAdapter.read(mobileCachePath), cacheBeforeFailedRestores, "Safety-backup failure changed the mobile cache");
-
-        const readbackFailureBackupName = "tinyLocal-cache-backup-2026-01-04T00-00-00-000.json";
-        await mobileAdapter.write(`${mobileCacheBackupDir}/${readbackFailureBackupName}`, restoredPayload);
-        const processBeforeReadbackFailure = mobileAdapter.process;
-        let injectedReadbackResultFailure = false;
-        mobileAdapter.process = async (vaultPath, update) => {
-          if (!injectedReadbackResultFailure && String(vaultPath) === mobileCachePath) {
-            injectedReadbackResultFailure = true;
-            const next = await processBeforeReadbackFailure.call(mobileAdapter, vaultPath, update);
-            return `${next} `;
-          }
-          return await processBeforeReadbackFailure.call(mobileAdapter, vaultPath, update);
-        };
-        try {
-          assert(!await mobilePlugin.cache.restoreFromBackup(readbackFailureBackupName), "Mobile restore accepted an inconsistent atomic-process result");
-        } finally {
-          mobileAdapter.process = processBeforeReadbackFailure;
-        }
-        assert(injectedReadbackResultFailure, "Mobile restore readback failure was not injected");
-        assert.equal(await mobileAdapter.read(mobileCachePath), cacheBeforeFailedRestores, "Failed mobile restore did not roll back the disk cache");
-        assert.equal(JSON.stringify(mobilePlugin.cache.cacheData), memoryBeforeFailedRestores, "Failed mobile restore did not roll back the in-memory cache");
-
-        const oversizedBackupName = "tinyLocal-cache-backup-2026-01-05T00-00-00-000.json";
-        const oversizedBackupPath = `${mobileCacheBackupDir}/${oversizedBackupName}`;
-        await mobileAdapter.write(oversizedBackupPath, restoredPayload);
-        const originalRestoreLimit = mobilePlugin.getPlatformPorts().runtime.maxBufferedFileBytes;
-        const statBeforeOversizedRestore = mobileAdapter.stat;
-        let oversizedRestoreRead = false;
-        const readBeforeOversizedRestore = mobileAdapter.read;
-        mobilePlugin.getPlatformPorts().runtime.maxBufferedFileBytes = 64;
-        mobileAdapter.stat = async (vaultPath) => String(vaultPath) === oversizedBackupPath
-          ? { type: "file", ctime: 1, mtime: 1, size: 1 }
-          : await statBeforeOversizedRestore.call(mobileAdapter, vaultPath);
-        mobileAdapter.read = async (vaultPath) => {
-          if (String(vaultPath) === oversizedBackupPath) oversizedRestoreRead = true;
-          return await readBeforeOversizedRestore.call(mobileAdapter, vaultPath);
-        };
-        try {
-          assert(!await mobilePlugin.cache.restoreFromBackup(oversizedBackupName), "Mobile restore accepted a backup exceeding the post-read UTF-8 byte limit");
-        } finally {
-          mobileAdapter.stat = statBeforeOversizedRestore;
-          mobileAdapter.read = readBeforeOversizedRestore;
-          mobilePlugin.getPlatformPorts().runtime.maxBufferedFileBytes = originalRestoreLimit;
-        }
-        assert(oversizedRestoreRead, "Mobile restore did not exercise its post-read byte-limit check");
-        assert.equal(await mobileAdapter.read(mobileCachePath), cacheBeforeFailedRestores, "Oversized mobile restore changed the cache");
-        assert(!await mobilePlugin.cache.restoreFromBackup("../tinyLocal-cache-backup-2026-01-05T00-00-00-000.json"), "Mobile restore accepted path traversal");
-      } finally {
-        console.error = originalConsoleErrorForMobile;
-      }
-      assert(mobileRestoreErrors.length >= 5, "Expected mobile restore failures were not surfaced through error logging");
-
-	      mobilePlugin.cache.saveCacheDelayMs = 60_000;
-	      mobilePlugin.cache.cacheData.entries["v2:old-unload"] = concurrentEntry("Images/old-unload.png", 201);
-	      const pendingOldUnloadSave = mobilePlugin.cache.saveCache({ mergeDiskEntries: true });
-	      assert(mobilePlugin.cache.saveCacheTimer, "Mobile unload test did not leave a genuinely pending cache save");
-
-	      const mobileReloadedPlugin = new MobilePluginClass();
-	      mobileReloadedPlugin.app = mobileApp;
-	      mobileReloadedPlugin.manifest = mobilePlugin.manifest;
-	      await mobileReloadedPlugin.initializePlugin();
-	      mobileReloadedPlugin.cache.saveCacheDelayMs = 60_000;
-	      mobileReloadedPlugin.cache.cacheData.entries["v2:new-load"] = concurrentEntry("Images/new-load.png", 202);
-	      const pendingNewLoadSave = mobileReloadedPlugin.cache.saveCache({ mergeDiskEntries: true });
-	      let releaseMobileProcessBarrier;
-	      let markMobileProcessEntered;
-	      let mobileProcessBarrierUsed = false;
-	      const mobileProcessEntered = new Promise((resolve) => { markMobileProcessEntered = resolve; });
-	      const mobileProcessRelease = new Promise((resolve) => { releaseMobileProcessBarrier = resolve; });
-	      mobileProcessBarrier = async () => {
-	        if (mobileProcessBarrierUsed) return;
-	        mobileProcessBarrierUsed = true;
-	        markMobileProcessEntered();
-	        await mobileProcessRelease;
-	      };
-	      const newLoadFlush = mobileReloadedPlugin.cache.flushPendingCacheSave();
-	      await mobileProcessEntered;
-	      mobilePlugin.onunload();
-	      await new Promise((resolve) => setImmediate(resolve));
-	      assert(mobilePlugin.cache.activeWritePromise, "Old mobile unload did not queue behind the active new-load cache process");
-	      releaseMobileProcessBarrier();
-	      await Promise.all([pendingOldUnloadSave, pendingNewLoadSave, newLoadFlush]);
-	      mobileProcessBarrier = null;
-	      await Promise.all([
-	        mobilePlugin.cache.activeWritePromise || Promise.resolve(),
-	        mobileReloadedPlugin.cache.activeWritePromise || Promise.resolve()
-	      ]);
-	      const mobileRawCache = JSON.parse(await mobileAdapter.read(mobileCachePath));
-	      const mobileReloadPaths = new Set(Object.values(mobileRawCache.entries).map((entry) => entry.path));
-	      assert(mobileReloadPaths.has("Images/old-unload.png") && mobileReloadPaths.has("Images/new-load.png"), "Mobile old-unload/new-load overlap lost a cache entry");
-	      mobileReloadedPlugin.onunload();
-    } finally {
-      console.error = originalConsoleErrorForMobile;
-      mobileNodeModuleBan = false;
-      Object.assign(MobileObsidianMock.Platform, originalPlatformState);
-	      if (previousMobileWorker === undefined) {
-        delete global.Worker;
-      } else {
-        global.Worker = previousMobileWorker;
-	      }
-      global.setTimeout = stubbedSetTimeout;
-      global.clearTimeout = stubbedClearTimeout;
-      delete global.window.JS_SHA256_NO_NODE_JS;
-      delete global.window.JS_MD5_NO_NODE_JS;
-      delete require.cache[artifactPath];
-      fs.rmSync(mobileTemp, { recursive: true, force: true });
-    }
-  })(), 30000);
+  await runMobileProfile({
+    withTestTimeout, artifact, originalGlobals, compileTsModuleForTest, plugin,
+    setMobileNodeBan: (enabled) => { mobileNodeModuleBan = enabled; },
+    createMockFile, toArrayBuffer, mockLocalStorage
+  });
 
   // ponytail: keep the approved bug reproductions in one block and one failing signal.
   const bugReproducerObserved = {

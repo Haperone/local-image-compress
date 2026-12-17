@@ -313,6 +313,7 @@ function createFixture(existingMemoryFs = null) {
       newFileBatchFlushTimer: null,
       newFileBatchDrainRescheduleRequested: false
     },
+    batchCompressionService: { lastReport: { items: [["Images/original.jpg", "too_small"]] } },
     compressor: {
       getOutputPath(filePath, outputFolder) { return `${normalize(outputFolder)}/${normalize(filePath)}`; },
       async compress(file) { return { success: false, skipReason: `mock:${file.path}` }; }
@@ -444,11 +445,18 @@ async function main() {
   });
 
   await runTest("unavailable persistent storage blocks crash-unsafe QA ownership", async () => {
+    const cause = new Error("storage unavailable at /storage/emulated/0/Vault/private.jpg");
     const localStorage = {
       getItem() { throw new Error("storage unavailable"); },
-      setItem() { throw new Error("storage unavailable"); }
+      setItem() { throw cause; }
     };
-    await assert.rejects(getMobileQaDeviceOwnerId({ localStorage }), /requires persistent local storage/i);
+    await assert.rejects(getMobileQaDeviceOwnerId({ localStorage }), (error) => {
+      assert.match(error.message, /requires persistent local storage.*<redacted-path>/i);
+      assert.equal(error.cause, cause);
+      assert.doesNotMatch(error.message, /private\.jpg/);
+      assert.equal(Object.keys(error).includes("cause"), false);
+      return true;
+    });
   });
 
   await runTest("marker guard performs no Vault writes", async () => {
@@ -494,8 +502,11 @@ async function main() {
     const fixture = createFixture();
     await addMarker(fixture.memoryFs);
     const writesAfterMarker = fixture.memoryFs.writeCount;
+    const originalReport = fixture.plugin.batchCompressionService.lastReport;
     const store = new MobileQaSessionStore(fixture.plugin, fixture.ports, OWNER);
     const prepared = await store.prepare(SESSION, PROFILE);
+    assert.equal(fixture.plugin.batchCompressionService.lastReport, null);
+    fixture.plugin.batchCompressionService.lastReport = { items: [["fixture.png", "outside"]] };
     assert(prepared.journal.sessionRoot.startsWith("QA-LIC-Mobile-"));
     assert(fixture.plugin.cache.cacheFile.startsWith(prepared.journal.stateRoot));
     assert.deepEqual(fixture.plugin.settings.allowedRoots, [prepared.journal.sessionRoot]);
@@ -537,6 +548,7 @@ async function main() {
     }
     const cleanup = await store.restoreAndCleanup(prepared, true);
     assert.equal(cleanup.status, "pass");
+    assert.equal(fixture.plugin.batchCompressionService.lastReport, originalReport);
     assert.equal(cleanup.productCacheUntouched, true);
     assert.equal(fixture.plugin.cache.cacheFile, PRODUCT_CACHE);
     assert.deepEqual(fixture.plugin.settings.allowedRoots, ["Images"]);
@@ -572,12 +584,22 @@ async function main() {
   await runTest("cleanup restores methods settings and cache pointers after isolated cache flush failure", async () => {
     const fixture = createFixture();
     await addMarker(fixture.memoryFs);
+    const methods = [
+      [fixture.plugin, "getBackupStoragePaths"],
+      [fixture.plugin, "saveSettings"],
+      [fixture.plugin.compressor, "compress"],
+      [fixture.plugin.batchCompressionService, "lastReport"]
+    ].map(([target, key]) => ({ target, key, original: Object.getOwnPropertyDescriptor(target, key) }));
     const store = new MobileQaSessionStore(fixture.plugin, fixture.ports, OWNER);
     const prepared = await store.prepare(SESSION, PROFILE);
+    fixture.plugin.batchCompressionService.lastReport = { items: [["fixture.png", "outside"]] };
     fixture.plugin.cache.flushPendingCacheSave = async () => false;
     const cleanup = await store.restoreAndCleanup(prepared, true);
     assert.equal(cleanup.status, "fail");
     assert.equal(cleanup.settingsRestored, true);
+    for (const { target, key, original } of methods) {
+      assert.deepEqual(Object.getOwnPropertyDescriptor(target, key), original, `Changed ${key} during mobile QA`);
+    }
     assert.equal(fixture.plugin.cache.cacheFile, PRODUCT_CACHE);
     assert.deepEqual(fixture.plugin.settings.allowedRoots, ["Images"]);
     await fixture.plugin.saveSettings();

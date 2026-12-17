@@ -3,16 +3,18 @@
 const assert = require("assert");
 const crypto = require("crypto");
 const fs = require("fs");
+const { createTestDirectory, removeTestDirectory } = require("./test-directory");
 const os = require("os");
 const path = require("path");
 const {
   RuntimeQaOwnershipLedger,
+  createIsolatedRuntimeCache,
   cleanupRuntimeQaOwnershipLedger,
   cleanupRuntimeQaOwnershipLedgers
 } = require("./runtime-qa-ownership");
 
 function createHarness(sessionId) {
-  const temporaryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-runtime-qa-ownership-"));
+  const temporaryRoot = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-runtime-qa-ownership-"));
   const vaultRoot = path.join(temporaryRoot, "Vault");
   const pluginInstallDir = path.join(vaultRoot, ".obsidian", "plugins", "local-image-compress");
   fs.mkdirSync(pluginInstallDir, { recursive: true });
@@ -84,7 +86,102 @@ function stageGenerationCrash(harness, mode) {
   }
 }
 
-function main() {
+async function main() {
+  class TestCache {
+    constructor(app, cacheBackupsDir, ports) {
+      Object.assign(this, { app, cacheBackupsDir, ports, cacheFile: "live/cache.json", entries: {} });
+    }
+  }
+  const original = new TestCache({}, "live/backups", {});
+  original.entries.first = { size: 15 };
+  original.flushPendingCacheSave = async () => false;
+  await assert.rejects(createIsolatedRuntimeCache(original, "qa/cache.json", "qa/backups"), /pending product/);
+  original.flushPendingCacheSave = async () => true;
+  let release;
+  original.lastAccessSavePromise = new Promise((resolve) => { release = resolve; });
+  let ready = false;
+  const pending = createIsolatedRuntimeCache(original, "qa/cache.json", "qa/backups").then((value) => {
+    ready = true;
+    return value;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(ready, false);
+  release();
+  const isolated = await pending;
+  assert.deepEqual(isolated.entries, {});
+  assert.equal(isolated.cacheFile, "qa/cache.json");
+  assert.equal(isolated.cacheBackupsDir, "qa/backups");
+  assert.equal(original.cacheFile, "live/cache.json");
+  assert.equal(original.cacheBackupsDir, "live/backups");
+  assert.deepEqual(original.entries, { first: { size: 15 } });
+
+  const live = createHarness("a".repeat(32));
+  try {
+    const { ledger } = live;
+    const image = writeOwnedFile(ledger, "Note/current.jpg", "qa");
+    const foreign = path.join(ledger.paths.visibleRoot, "keep.txt");
+    fs.writeFileSync(foreign, "foreign");
+    assert.throws(() => ledger.cleanup({ filesOnly: true }), /unknown file/);
+    assert(fs.existsSync(image));
+    fs.unlinkSync(foreign);
+    assert.equal(ledger.cleanup({ filesOnly: true }), true);
+    assert(!fs.existsSync(image));
+    assert(fs.existsSync(path.dirname(image)));
+    assert(fs.existsSync(ledger.paths.ledgerPath));
+    fs.writeFileSync(foreign, "late arrival");
+    assert.throws(() => ledger.cleanup(), /unknown file/);
+    assert.equal(fs.readFileSync(foreign, "utf8"), "late arrival");
+    fs.unlinkSync(foreign);
+    assert.equal(ledger.cleanup(), true);
+    assert(!fs.existsSync(ledger.paths.stateRoot));
+    assert(!fs.existsSync(ledger.paths.visibleRoot));
+  } finally {
+    removeTestDirectory(live.temporaryRoot);
+  }
+
+  for (const mode of ["visible", "state", "busy", "replaced", "foreign"]) {
+    const { ledger, temporaryRoot } = createHarness("b".repeat(32));
+    const { stateRoot, visibleRoot, ledgerPath } = ledger.paths;
+    const target = mode === "state" ? stateRoot : visibleRoot;
+    const removeDirectory = fs.rmdirSync;
+    let attempts = 0;
+    try {
+      writeOwnedFile(ledger, "Note/image.jpg", "test");
+      assert.equal(ledger.cleanup({ filesOnly: true }), true);
+      fs.rmdirSync = (dir) => {
+        if (dir !== target) return removeDirectory(dir);
+        attempts++;
+        if (mode === "state") {
+          assert(!fs.existsSync(visibleRoot), "Release visible fixtures before removing the session state");
+        } else {
+          assert(fs.existsSync(ledgerPath), "Keep the ownership ledger while removing visible fixtures");
+        }
+        if (attempts === 1 || mode === "busy") {
+          if (mode === "replaced") {
+            fs.renameSync(dir, path.join(temporaryRoot, "original"));
+            fs.mkdirSync(dir);
+          }
+          if (mode === "foreign") fs.writeFileSync(path.join(dir, "keep"), "late");
+          throw Object.assign(new Error("Directory still busy"), { code: "ENOTEMPTY" });
+        }
+        return removeDirectory(dir);
+      };
+      if (mode === "visible" || mode === "state") {
+        assert.equal(ledger.cleanup(), true);
+        assert.equal(attempts, 2);
+        assert(!fs.existsSync(visibleRoot) && !fs.existsSync(stateRoot));
+      } else {
+        assert.throws(() => ledger.cleanup(), /busy|changed/);
+        assert.equal(attempts, mode === "busy" ? 3 : 1);
+        assert(fs.existsSync(visibleRoot) && fs.existsSync(ledgerPath));
+        if (mode === "foreign") assert.equal(fs.readFileSync(path.join(target, "keep"), "utf8"), "late");
+      }
+    } finally {
+      fs.rmdirSync = removeDirectory;
+      removeTestDirectory(temporaryRoot);
+    }
+  }
+
   const directoryHarness = createHarness("0".repeat(32));
   try {
     const nestedDirectory = path.join(directoryHarness.ledger.paths.visibleRoot, "Compressed", "nested", "output");
@@ -98,7 +195,7 @@ function main() {
       assert(directoryHarness.ledger.payload.directories.includes(expectedDirectory), `missing owned ancestor: ${expectedDirectory}`);
     }
   } finally {
-    fs.rmSync(directoryHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(directoryHarness.temporaryRoot);
   }
 
   const cleanupHarness = createHarness("1".repeat(32));
@@ -115,7 +212,7 @@ function main() {
     assert(!fs.existsSync(cleanupHarness.ledger.paths.visibleRoot), "exact owned visible root was retained");
     assert(fs.existsSync(path.join(foreignPrefixRoot, "foreign.txt")), "foreign prefix root was removed");
   } finally {
-    fs.rmSync(cleanupHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(cleanupHarness.temporaryRoot);
   }
 
   const leaseHarness = createHarness("6".repeat(32));
@@ -124,7 +221,7 @@ function main() {
     leaseHarness.ledger.recordCacheLeaseArtifactsSync(lease.cacheFilePath);
     assert.equal(leaseHarness.ledger.cleanup(), true, "valid released cache lease was not cleaned");
   } finally {
-    fs.rmSync(leaseHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(leaseHarness.temporaryRoot);
   }
 
   for (const [sessionId, mode] of [
@@ -138,7 +235,7 @@ function main() {
       assert.equal(generationHarness.ledger.cleanup(), true, `ownership generation recovery failed: ${mode}`);
       assert(!fs.existsSync(generationHarness.ledger.paths.stateRoot), `generation state root was retained: ${mode}`);
     } finally {
-      fs.rmSync(generationHarness.temporaryRoot, { recursive: true, force: true });
+      removeTestDirectory(generationHarness.temporaryRoot);
     }
   }
 
@@ -163,7 +260,7 @@ function main() {
     assert.equal(interruptedControlHarness.ledger.cleanup(), true, "control-file cleanup did not recover after interruption");
     assert(!fs.existsSync(interruptedControlHarness.ledger.paths.stateRoot), "interrupted control state root was retained");
   } finally {
-    fs.rmSync(interruptedControlHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(interruptedControlHarness.temporaryRoot);
   }
 
   const detachedControlHarness = createHarness("e".repeat(32));
@@ -187,7 +284,7 @@ function main() {
     assert.equal(detachedControlHarness.ledger.cleanup(), true, "detached control cleanup did not recover after interruption");
     assert(!fs.existsSync(detachedControlHarness.ledger.paths.stateRoot), "detached control state root was retained");
   } finally {
-    fs.rmSync(detachedControlHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(detachedControlHarness.temporaryRoot);
   }
 
   const duplicateControlHarness = createHarness("f".repeat(32));
@@ -199,7 +296,7 @@ function main() {
     assert(fs.existsSync(ownedPath), "duplicate control cleanup partially removed owned data");
     assert(fs.existsSync(controlPath), "duplicate control cleanup removed the canonical control file");
   } finally {
-    fs.rmSync(duplicateControlHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(duplicateControlHarness.temporaryRoot);
   }
 
   const duplicateRevisionHarness = createHarness("f".repeat(32));
@@ -216,7 +313,7 @@ function main() {
     assert(fs.existsSync(generationPath), "duplicate revision cleanup removed the finalized generation");
     assert(fs.existsSync(pendingPath), "duplicate revision cleanup removed the pending generation");
   } finally {
-    fs.rmSync(duplicateRevisionHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(duplicateRevisionHarness.temporaryRoot);
   }
 
   const duplicateDataHarness = createHarness("f".repeat(32));
@@ -231,7 +328,7 @@ function main() {
     assert(fs.existsSync(detachedPath), "duplicate data cleanup removed the first detached representation");
     assert(fs.existsSync(doubleDetachedPath), "duplicate data cleanup removed the second detached representation");
   } finally {
-    fs.rmSync(duplicateDataHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(duplicateDataHarness.temporaryRoot);
   }
 
   const symbolicLinkHarness = createHarness("f".repeat(32));
@@ -247,7 +344,7 @@ function main() {
     assert(fs.existsSync(ownedPath), "symbolic-link cleanup partially removed an owned sibling");
     assert.equal(fs.readFileSync(foreignFile, "utf8"), "foreign", "symbolic-link cleanup changed the external target");
   } finally {
-    fs.rmSync(symbolicLinkHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(symbolicLinkHarness.temporaryRoot);
   }
 
   const invalidLeaseHarness = createHarness("7".repeat(32));
@@ -256,7 +353,7 @@ function main() {
     assert.throws(() => invalidLeaseHarness.ledger.recordCacheLeaseArtifactsSync(lease.cacheFilePath), /identity is invalid/);
     assert(!invalidLeaseHarness.ledger.payload.files.some((entry) => entry.path === lease.lockPath), "invalid lease was adopted");
   } finally {
-    fs.rmSync(invalidLeaseHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(invalidLeaseHarness.temporaryRoot);
   }
 
   const copiedLeaseHarness = createHarness("8".repeat(32));
@@ -268,7 +365,7 @@ function main() {
     assert.throws(() => copiedLeaseHarness.ledger.recordCacheLeaseArtifactsSync(lease.cacheFilePath), /identity is invalid/);
     assert(!copiedLeaseHarness.ledger.payload.files.some((entry) => entry.path === lease.lockPath), "copied lease bytes were adopted without hard-link identity");
   } finally {
-    fs.rmSync(copiedLeaseHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(copiedLeaseHarness.temporaryRoot);
   }
 
   const racedLeaseHarness = createHarness("c".repeat(32));
@@ -287,7 +384,7 @@ function main() {
     );
     assert(!racedLeaseHarness.ledger.payload.files.some((entry) => entry.path === lease.lockPath), "raced lease replacement was adopted");
   } finally {
-    fs.rmSync(racedLeaseHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(racedLeaseHarness.temporaryRoot);
   }
 
   const atomicBatchHarness = createHarness("c".repeat(32));
@@ -303,7 +400,7 @@ function main() {
     ]), /changed before ownership commit/);
     assert.equal(JSON.stringify(atomicBatchHarness.ledger.payload), beforePayload, "failed ownership batch partially mutated the in-memory ledger");
   } finally {
-    fs.rmSync(atomicBatchHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(atomicBatchHarness.temporaryRoot);
   }
 
   const unknownHarness = createHarness("2".repeat(32));
@@ -314,7 +411,7 @@ function main() {
     assert.throws(() => unknownHarness.ledger.cleanup(), /unknown file/);
     assert(fs.existsSync(ownedPath) && fs.existsSync(unknownPath), "cleanup partially deleted a tree with an unknown child");
   } finally {
-    fs.rmSync(unknownHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(unknownHarness.temporaryRoot);
   }
 
   const changedHarness = createHarness("3".repeat(32));
@@ -324,7 +421,7 @@ function main() {
     assert.throws(() => changedHarness.ledger.cleanup(), /changed owned file/);
     assert.equal(fs.readFileSync(ownedPath, "utf8"), "changed", "changed owned file was removed");
   } finally {
-    fs.rmSync(changedHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(changedHarness.temporaryRoot);
   }
 
   const movedHarness = createHarness("5".repeat(32));
@@ -341,7 +438,7 @@ function main() {
     assert.equal(movedHarness.ledger.cleanup(), true, "exact moved output identity was not reconciled");
     assert(!fs.existsSync(movedHarness.ledger.paths.visibleRoot), "reconciled move session was retained");
   } finally {
-    fs.rmSync(movedHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(movedHarness.temporaryRoot);
   }
 
   const foreignParentHarness = createHarness("5".repeat(32));
@@ -356,7 +453,7 @@ function main() {
     });
     assert.equal(fs.readFileSync(foreignPath, "utf8"), "foreign", "parent cleanup changed or removed a foreign child");
   } finally {
-    fs.rmSync(foreignParentHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(foreignParentHarness.temporaryRoot);
   }
 
   const staleHarness = createHarness("4".repeat(32));
@@ -373,10 +470,13 @@ function main() {
     assert(!fs.existsSync(path.dirname(staleHarness.ledger.paths.stateRoot)), "successful cleanup retained the empty runtime QA parent");
     assert(!fs.existsSync(path.dirname(path.dirname(staleHarness.ledger.paths.stateRoot))), "successful cleanup retained the empty QA backup parent");
   } finally {
-    fs.rmSync(staleHarness.temporaryRoot, { recursive: true, force: true });
+    removeTestDirectory(staleHarness.temporaryRoot);
   }
 
   console.log("Runtime QA ownership tests passed.");
 }
 
-main();
+main().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+});

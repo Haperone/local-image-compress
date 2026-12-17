@@ -8,6 +8,7 @@ export interface PngQualitySettings {
 export interface LocalImageCompressSettings {
   pngQuality: PngQualitySettings;
   jpegQuality: number;
+  resourceSaver?: boolean;
   allowedRoots: string[];
   outputFolder: string;
   autoCompressNewFiles: boolean;
@@ -18,6 +19,14 @@ export interface LocalImageCompressSettings {
   autoBackupsRetentionDays: number;
   autoMoveCompressedEnabled: boolean;
   autoMoveCompressedThreshold: number;
+}
+
+export function cloneSettings(settings: LocalImageCompressSettings): LocalImageCompressSettings {
+  return {
+    ...settings,
+    pngQuality: { ...settings.pngQuality },
+    allowedRoots: [...settings.allowedRoots]
+  };
 }
 
 export const DEFAULT_SETTINGS: LocalImageCompressSettings = {
@@ -75,8 +84,8 @@ export function getInternalWorkerPoolSize(hardwareConcurrency?: unknown) {
   return Math.max(1, Math.min(INTERNAL_MAX_WORKER_POOL_SIZE, halfCores || 1));
 }
 
-export function getPlatformWorkerPoolSize(isMobile: boolean, hardwareConcurrency?: unknown) {
-  return isMobile ? 1 : getInternalWorkerPoolSize(hardwareConcurrency);
+export function getPlatformWorkerPoolSize(isMobile: boolean, hardwareConcurrency?: unknown, resourceSaver = false) {
+  return isMobile || resourceSaver ? 1 : getInternalWorkerPoolSize(hardwareConcurrency);
 }
 
 export function getMaxInputSizeMb(isMobile: boolean) {
@@ -123,13 +132,15 @@ function normalizeBoolean(value: unknown, fallback: boolean) {
 }
 
 function normalizeAllowedRoots(value: unknown) {
-  if (!Array.isArray(value)) {
+  if (value == null) {
     return [...DEFAULT_SETTINGS.allowedRoots];
   }
-  return value
-    .filter((root): root is string => typeof root === "string")
-    .map((root) => normalizeVaultPathRoot(root))
-    .filter((root) => root.length > 0);
+  // An empty list authorizes the entire Vault. Never infer it from unrecognized data.
+  const roots = typeof value === "string" ? [value] : value;
+  if (!Array.isArray(roots) || roots.some((root) => typeof root !== "string")) {
+    throw new Error("Invalid allowed folders in settings");
+  }
+  return [...new Set(roots.map((root: string) => normalizeVaultPathRoot(root)).filter(Boolean))];
 }
 
 function normalizePngQuality(value: unknown): PngQualitySettings {
@@ -142,6 +153,8 @@ function normalizePngQuality(value: unknown): PngQualitySettings {
 export function normalizeSettings(loadedData: unknown): LocalImageCompressSettings {
   const rawSource = loadedData && typeof loadedData === "object" ? loadedData as Partial<LocalImageCompressSettings> & Record<string, unknown> : {};
   const source = { ...rawSource };
+  // Keep the original settings shape unless the user opts in.
+  if (source.resourceSaver !== true) delete source.resourceSaver;
   for (const key of REMOVED_SETTING_KEYS) {
     delete source[key];
   }

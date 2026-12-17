@@ -147,6 +147,7 @@ class ObsidianBase {
   }
   addChild(component) {
     this.children.push(component);
+    component.load?.();
     return component;
   }
   removeChild(component) {
@@ -394,6 +395,7 @@ async function verifyMobilePlatform(platformName, platform) {
   const app = createApp(adapter, window, document);
   const obsidian = new Proxy({
     apiVersion: "test-app",
+    Component: require("./smoke/mock-dom").Component,
     Plugin: ObsidianBase,
     PluginSettingTab: ObsidianBase,
     Modal: ObsidianBase,

@@ -1,0 +1,75 @@
+{
+  "version": "1.0.1",
+  "rev": "a813fbc",
+  "files": [
+    {
+      "path": "Фото/окно.jpg",
+      "size": 40000,
+      "mtime": 1797477595955.5547,
+      "byte": 66
+    },
+    {
+      "path": "Фото/ночь.png",
+      "size": 1200,
+      "mtime": 1797477595905.937,
+      "byte": 65
+    }
+  ],
+  "settings": {
+    "pngQuality": {
+      "min": 65,
+      "max": 80
+    },
+    "jpegQuality": 77,
+    "allowedRoots": [
+      "Фото"
+    ],
+    "outputFolder": "Compressed",
+    "autoCompressNewFiles": false,
+    "autoBackgroundCompression": false,
+    "autoBackgroundThreshold": 50,
+    "inactivityThresholdMinutes": 2,
+    "cacheRetentionMonths": 12,
+    "autoCleanupGhostsOnStart": false,
+    "autoBackupsRetentionEnabled": false,
+    "autoBackupsRetentionDays": 30,
+    "autoMoveCompressedEnabled": false,
+    "autoMoveCompressedThreshold": 50
+  },
+  "cache": {
+    "entries": {
+      "v2:5d6e66ddaf9d0137301b894b9be0712473e01bd7d511675490a3acf869559480": {
+        "path": "Фото/окно.jpg",
+        "md5": "87c841b873fc8af2a3fc677f014a1be5",
+        "mtime": 1797477595906,
+        "timestamp": 1797477595955,
+        "lastAccessMs": 1797477595985,
+        "originalSize": 80000,
+        "sourceMtime": 1797477595906,
+        "sourceSize": 80000,
+        "state": "moved",
+        "stateUpdatedAt": 1797477595955,
+        "pendingSince": 1797477595939,
+        "outputPath": "Compressed/Фото/окно.jpg",
+        "outputMtime": 1797477595938,
+        "outputSize": 40000,
+        "processedMtime": 1797477595956,
+        "processedSize": 40000
+      },
+      "v2:0c7a0d0a2d116be6bc146e500e6d3e22f5763074549a4c1523f809a8f4999c53": {
+        "path": "Фото/ночь.png",
+        "md5": "60f1a26612dc049ce3e00fe917b6475d",
+        "mtime": 1797477595905.937,
+        "timestamp": 1797477595971,
+        "lastAccessMs": 1797477595985,
+        "state": "skipped",
+        "stateUpdatedAt": 1797477595971,
+        "skipReason": "too_small",
+        "originalSize": 1200,
+        "sourceMtime": 1797477595906,
+        "sourceSize": 1200
+      }
+    },
+    "version": "2.0.0"
+  }
+}

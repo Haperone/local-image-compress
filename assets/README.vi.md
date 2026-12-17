@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF và AVIF được chủ ý bỏ qua trong bản phát 
 | Chất lượng JPEG | Chất lượng nén JPEG | 1-95 | `85` |
 | Gốc được phép | Đường dẫn tương đối được phép nén. Trống = toàn bộ kho | danh sách chuỗi | trống |
 | Thư mục đầu ra | Nơi lưu tệp đã nén | chuỗi | `Compressed` |
+| Tiết kiệm tài nguyên | Nén từng ảnh và giới hạn số tệp được kiểm tra cùng lúc. Chất lượng ảnh không đổi. | boolean | `false` |
 | Tự động nén tệp mới | Nén hình ảnh mới khi được thêm | boolean | `false` |
 | Nén nền | Nén trong nền khi không hoạt động | boolean | `true` |
 | Ngưỡng nén nền | Số ảnh chưa nén cần có để tự động bắt đầu | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF và AVIF được chủ ý bỏ qua trong bản phát 
 1. Tệp đã nén được lưu trong `Compressed` và giữ nguyên cấu trúc đường dẫn ban đầu.
 2. Bộ nhớ đệm ghi lại tệp đã xử lý và kích thước gốc để tránh nén lặp và tính chính xác dung lượng tiết kiệm.
 3. “Di chuyển tệp đã nén” đưa tệp từ `Compressed` về vị trí ban đầu nếu tệp gốc nằm trong một gốc được phép. Bản sao lưu được tạo trước.
+
+Trước khi nén hàng loạt theo cách thủ công, bạn có thể xem dung lượng ước tính sẽ tiết kiệm. Bạn có thể tạm dừng, tiếp tục hoặc hủy hàng đợi. Trong phần cài đặt, hãy xem lý do bỏ qua tệp trong đợt gần nhất của phiên này và dung lượng tiết kiệm theo thư mục và định dạng.
+
+Trước khi di chuyển thủ công, hãy kiểm tra các tệp sẽ bị thay thế và dung lượng cần để sao lưu. Bạn có thể kiểm tra lịch sử mà không làm thay đổi dữ liệu và so sánh bản sao lưu với lịch sử hiện tại trước khi xác nhận khôi phục.
 
 Tệp rất nhỏ thường được bỏ qua (PNG `<5KB`, JPEG `<10KB`).
 
@@ -130,7 +135,10 @@ Tải lại plugin. Nếu lỗi lặp lại, hãy đưa phiên bản Obsidian, n
 Mặc định trong `Compressed`. Để thay thế tệp gốc, dùng “Di chuyển tệp đã nén”.
 
 **Dung lượng tiết kiệm được tính như thế nào?**
-Kết quả chính xác khi bộ nhớ đệm có kích thước gốc và đầu ra. Với PNG/JPEG chưa nén, plugin dùng ước tính thận trọng với tỷ lệ có giới hạn; kích thước tệp nén hiện tại được đọc từ đĩa khi cần.
+Tiện ích so sánh kích thước ảnh gốc với kích thước sau khi nén. Nếu bản ghi cũ thiếu kích thước gốc, dấu `~` cho biết kết quả là giá trị ước tính. Ảnh bị bỏ qua hoặc chưa xử lý không được tính vào dung lượng tiết kiệm.
+
+**Làm thế nào để giữ lại cài đặt và lịch sử khi cập nhật?**
+Giữ nguyên `data.json` và `tinyLocal-cache.json` trong thư mục tiện ích. Khi cập nhật thủ công, chỉ thay thế `main.js`, `manifest.json` và `styles.css`.
 
 ### Giấy phép
 GPL-3.0-or-later. Giấy phép và thông báo của bên thứ ba: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

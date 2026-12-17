@@ -1,47 +1,16 @@
 import * as obsidian from "obsidian";
 import { getBackupStoragePaths } from "./backup-storage";
-import { getCacheTempFilePath, LEGACY_CACHE_FILE_NAME } from "./cache-file-names";
+import { LEGACY_CACHE_FILE_NAME } from "./cache-file-names";
 import type { FsLease, FsSyncPort, PlatformPorts, ReplaceFileOptions } from "./platform/ports";
-import { CacheBackupStore } from "./services/cache-backup-store";
+import { CacheBackupStore, type CacheRestorePreview } from "./services/cache-backup-store";
+import { inspectCacheHistory, type CacheDiagnosticsOptions } from "./services/cache-diagnostics";
+import { CacheStorage, type CacheWriteOptions, type PendingCacheWrite } from "./services/cache-storage";
+import { CacheFreshness, type CacheFileIdentity } from "./services/cache-freshness";
+import { CacheRecords } from "./services/cache-records";
+import { CachePathIndex } from "./services/cache-path-index";
 import { CacheCompaction } from "./services/cache-compaction";
 import type { CacheData, CacheEntry, CacheEntryState, CacheMutationRevision, CachePathEntries, CompressionArtifactContext, FileStatsLike, FreshCacheEntry, ImageFileLike, TimerHandle } from "./types";
-import { getErrorCode, getLogTag, getVaultFileByPath, isSafeVaultRelativePath, normalizeVaultPath, normalizeVaultPathForComparison, randomHexSuffix, randomHexSuffixSync, vaultPathsEqual } from "./utils";
-
-type CacheWriteOptions = {
-  mergeDiskEntries?: boolean;
-  // Access-only snapshots may update surviving entries but must never recreate
-  // a key removed by an authoritative compaction in another instance.
-  existingEntriesOnly?: boolean;
-  // Authoritative writes (e.g. clearCache) must NOT merge disk entries even when coalesced with a
-  // concurrent additive save — they intentionally overwrite the whole cache.
-  authoritative?: boolean;
-  // undefined means no caller CAS; null means the cache must still be absent.
-  expectedRevision?: string | null;
-  requiredEntryMutation?: {
-    cacheKey: string;
-    revision: CacheMutationRevision;
-    signature: string;
-  };
-};
-
-type PendingCacheWrite = {
-  version: 1;
-  ownerId: string;
-  createdAt: number;
-  mergeDiskEntries: boolean;
-  existingEntriesOnly: boolean;
-  expectedRevision: string | null;
-  acceptedRevisions: Array<string | null>;
-  data: string;
-};
-
-type CacheFileIdentity = {
-  path: string;
-  stat: {
-    mtime: number;
-    size: number;
-  };
-};
+import { getErrorCode, getLogTag, getVaultFileByPath, isSafeVaultRelativePath, normalizeVaultPath, normalizeVaultPathForComparison, randomHexSuffixSync, vaultPathsEqual } from "./utils";
 
 type PendingMoveIdentity = CacheFileIdentity & {
   sourceSha256: string;
@@ -62,13 +31,13 @@ type CacheApp = obsidian.App & {
 type CacheWriteLock = FsLease;
 
 const CACHE_WRITE_LOCK_TIMEOUT_MS = 5_000;
-const CACHE_WRITE_LOCK_SYNC_TIMEOUT_MS = 500;
 const CACHE_WRITE_LOCK_RETRY_MS = 50;
-const CACHE_TEMP_STALE_MS = 5 * 60_000;
-const CACHE_TEMP_FILE_PATTERN = /^\.tinyLocal-cache-\d+-(\d+)-[a-f0-9]{32}\.tmp$/i;
-const PENDING_CACHE_FILE_PATTERN = /^\.tinyLocal-cache-pending-\d+-(\d+)-[a-f0-9]{32}\.json$/i;
 
 export class Cache {
+  private readonly storage = new CacheStorage(this);
+  private readonly records = new CacheRecords(this);
+  private readonly freshness = new CacheFreshness(this);
+  private readonly pathIndex = new CachePathIndex(this);
   CACHE_VERSION: string;
   app: CacheApp;
   readonly ports: PlatformPorts;
@@ -79,6 +48,7 @@ export class Cache {
   brokenCacheBackupPath: string | null;
   compressionSettingsProvider: ((file: ImageFileLike, skipReason?: string) => string | null) | null;
   isUnloadingProvider: (() => boolean) | null;
+  isBusyProvider?: () => boolean;
   saveCacheDelayMs: number;
   saveCacheTimer: TimerHandle | null;
   saveCachePromise: Promise<boolean> | null;
@@ -145,7 +115,7 @@ export class Cache {
     this.lastAccessSavePromise = null;
   }
   isAcceptingWrites() {
-    return this.acceptingWrites && !this.isUnloadingProvider?.();
+    return this.acceptingWrites && !this.backupStore.restoreInProgress && !this.isUnloadingProvider?.();
   }
   // The sync facet exists only on desktop; sync cache paths are unreachable on
   // mobile (locks disabled, unload flush falls back to async there).
@@ -186,20 +156,9 @@ export class Cache {
     }
     return lease;
   }
-  acquireCacheWriteLockSync(timeoutMs = CACHE_WRITE_LOCK_SYNC_TIMEOUT_MS): CacheWriteLock | null {
-    const lease = this.ports.fs.lease?.acquireSync(this.getCacheLockFile(), this.cacheLockOwnerId, timeoutMs, CACHE_WRITE_LOCK_RETRY_MS) || null;
-    if (!lease) {
-      console.warn(getLogTag(this), "Could not acquire cache write lease; skipping sync cache write to avoid multi-instance corruption");
-    }
-    return lease;
-  }
   async renewAndValidateCacheWriteLock(lock: CacheWriteLock) {
     const leasePort = this.ports.fs.lease;
     return !!leasePort && await leasePort.renew(lock) && await leasePort.validate(lock);
-  }
-  renewAndValidateCacheWriteLockSync(lock: CacheWriteLock) {
-    const leasePort = this.ports.fs.lease;
-    return !!leasePort && leasePort.renewSync(lock) && leasePort.validateSync(lock);
   }
   async releaseCacheWriteLock(lock: CacheWriteLock | null) {
     if (!lock) {
@@ -213,41 +172,14 @@ export class Cache {
       }
     }
   }
-  releaseCacheWriteLockSync(lock: CacheWriteLock | null) {
-    if (!lock) {
-      return;
-    }
-    try {
-      this.ports.fs.lease?.releaseSync(lock);
-    } catch (error) {
-      if (getErrorCode(error) !== "ENOENT") {
-        console.warn(getLogTag(this), "Cache write lock release failed:", error);
-      }
-    }
-  }
   getMutationRevision(value: unknown): CacheMutationRevision | null {
-    if (!this.isPlainRecord(value)) {
-      return null;
-    }
-    const counter = Number(value["counter"]);
-    const ownerId = value["ownerId"];
-    return Number.isSafeInteger(counter) && counter > 0 && typeof ownerId === "string" && ownerId.length > 0
-      ? { counter, ownerId }
-      : null;
+    return this.records.getMutationRevision(value);
   }
   compareMutationRevisions(left: CacheMutationRevision | null, right: CacheMutationRevision | null) {
-    if (!left || !right) {
-      return left ? 1 : right ? -1 : 0;
-    }
-    return left.counter - right.counter || (left.ownerId === right.ownerId ? 0 : left.ownerId > right.ownerId ? 1 : -1);
+    return this.records.compareMutationRevisions(left, right);
   }
   compareEntryMutations(left: CacheEntry, right: CacheEntry) {
-    const leftRevision = this.getMutationRevision(left.mutationRevision);
-    const rightRevision = this.getMutationRevision(right.mutationRevision);
-    if (leftRevision || rightRevision) {
-      return this.compareMutationRevisions(leftRevision, rightRevision);
-    }
-    return this.getEntryMutationTime(left) - this.getEntryMutationTime(right);
+    return this.records.compareEntryMutations(left, right);
   }
   nextMutationRevision(...candidates: Array<CacheMutationRevision | CacheEntry | null | undefined>): CacheMutationRevision {
     let counter = 0;
@@ -264,12 +196,12 @@ export class Cache {
     return entry;
   }
   getCacheTombstones(data: CacheData) {
-    return data.tombstones || {};
+    return this.records.getCacheTombstones(data);
   }
   setMutatedCacheEntry(cacheKey: string, entry: CacheEntry) {
     const tombstones = (this.cacheData.tombstones ??= {});
     this.stampEntryMutation(entry, this.cacheData.entries[cacheKey], tombstones[cacheKey]);
-    this.cacheData.entries[cacheKey] = entry;
+    this.pathIndex.write(cacheKey, entry);
     delete tombstones[cacheKey];
     return entry;
   }
@@ -277,81 +209,30 @@ export class Cache {
     const currentEntry = this.cacheData.entries[cacheKey];
     const tombstones = (this.cacheData.tombstones ??= {});
     tombstones[cacheKey] = this.nextMutationRevision(currentEntry, tombstones[cacheKey]);
-    delete this.cacheData.entries[cacheKey];
+    this.pathIndex.write(cacheKey, undefined);
     return tombstones[cacheKey];
   }
   mergeCacheEntries(diskEntries: Record<string, CacheEntry>, nextEntries: Record<string, CacheEntry>, existingEntriesOnly = false) {
-    const merged: Record<string, CacheEntry> = { ...diskEntries };
-    for (const [cacheKey, nextEntry] of Object.entries(nextEntries)) {
-      const diskEntry = merged[cacheKey];
-      if (!diskEntry) {
-        if (!existingEntriesOnly) {
-          merged[cacheKey] = nextEntry;
-        }
-        continue;
-      }
-      const selectedEntry = existingEntriesOnly || this.compareEntryMutations(diskEntry, nextEntry) >= 0
-        ? diskEntry
-        : nextEntry;
-      const lastAccessMs = Math.max(this.getEntryLastAccessTime(diskEntry), this.getEntryLastAccessTime(nextEntry));
-      merged[cacheKey] = lastAccessMs > 0 && this.getEntryLastAccessTime(selectedEntry) !== lastAccessMs
-        ? { ...selectedEntry, lastAccessMs }
-        : selectedEntry;
-    }
-    return merged;
+    return this.records.mergeCacheEntries(diskEntries, nextEntries, existingEntriesOnly);
   }
   mergeCacheTombstones(
     diskTombstones: Record<string, CacheMutationRevision>,
     nextTombstones: Record<string, CacheMutationRevision>,
     existingEntriesOnly = false
   ) {
-    const merged = { ...diskTombstones };
-    if (existingEntriesOnly) {
-      return merged;
-    }
-    for (const [cacheKey, nextRevision] of Object.entries(nextTombstones)) {
-      const diskRevision = merged[cacheKey];
-      if (!diskRevision || this.compareMutationRevisions(nextRevision, diskRevision) > 0) {
-        merged[cacheKey] = nextRevision;
-      }
-    }
-    return merged;
+    return this.records.mergeCacheTombstones(diskTombstones, nextTombstones, existingEntriesOnly);
   }
   buildMergedCachePayload(nextRawData: string, diskRawData: string, existingEntriesOnly = false) {
-    const nextData = this.normalizeCacheData(JSON.parse(nextRawData)).data;
-    const diskData = this.normalizeCacheData(JSON.parse(diskRawData)).data;
-    const entries = this.mergeCacheEntries(diskData.entries, nextData.entries, existingEntriesOnly);
-    const tombstones = this.mergeCacheTombstones(
-      this.getCacheTombstones(diskData),
-      this.getCacheTombstones(nextData),
-      existingEntriesOnly
-    );
-    for (const cacheKey of new Set([...Object.keys(entries), ...Object.keys(tombstones)])) {
-      const entry = entries[cacheKey];
-      const tombstone = tombstones[cacheKey];
-      if (!tombstone) {
-        continue;
-      }
-      const entryRevision = entry ? this.getMutationRevision(entry.mutationRevision) : null;
-      if (!entryRevision || this.compareMutationRevisions(tombstone, entryRevision) >= 0) {
-        delete entries[cacheKey];
-      } else {
-        delete tombstones[cacheKey];
-      }
-    }
-    return this.serializeForDisk({
-      ...diskData,
-      ...nextData,
-      entries,
-      tombstones,
-      version: this.CACHE_VERSION
-    });
+    return this.records.buildMergedCachePayload(nextRawData, diskRawData, existingEntriesOnly);
+  }
+  parseCacheJson(text: string): unknown {
+    return this.records.parseCacheJson(text);
   }
   getCacheRevision(rawData: string | null) {
     return rawData === null ? null : this.ports.hash.sha256Hex(rawData);
   }
   cachePayloadContainsRequiredMutation(rawData: string, required: NonNullable<CacheWriteOptions["requiredEntryMutation"]>) {
-    const entry = this.normalizeCacheData(JSON.parse(rawData)).data.entries[required.cacheKey];
+    const entry = this.normalizeCacheData(this.parseCacheJson(rawData)).data.entries[required.cacheKey];
     const revision = this.getMutationRevision(entry?.mutationRevision);
     return !!entry
       && !!revision
@@ -374,10 +255,6 @@ export class Cache {
       throw error;
     }
   }
-  mergeDiskCacheEntriesSync(nextRawData: string) {
-    const diskRawData = this.readCacheRawIfPresentSync();
-    return diskRawData === null ? nextRawData : this.buildMergedCachePayload(nextRawData, diskRawData);
-  }
   readCacheRawIfPresentSync() {
     try {
       return this.requireSyncFs().readTextSync(this.cacheFile);
@@ -389,118 +266,37 @@ export class Cache {
     }
   }
   isPlainRecord(value: unknown): value is Record<string, unknown> {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      return false;
-    }
-    const prototype: unknown = Object.getPrototypeOf(value);
-    return prototype === Object.prototype || prototype === null;
-  }
-  getRecordString(value: unknown, key: string): string | undefined {
-    if (!this.isPlainRecord(value)) {
-      return undefined;
-    }
-    const field = value[key];
-    return typeof field === "string" ? field : undefined;
+    return this.records.isPlainRecord(value);
   }
   cloneCacheValue(value: unknown): unknown {
-    if (value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
-      return value;
-    }
-    if (Array.isArray(value)) {
-      return value.map((entry) => this.cloneCacheValue(entry));
-    }
-    if (this.isPlainRecord(value)) {
-      return this.clonePlainRecord(value);
-    }
-    return undefined;
+    return this.records.cloneCacheValue(value);
   }
   clonePlainRecord(value: Record<string, unknown>) {
-    const clone: Record<string, unknown> = {};
-    for (const [key, nestedValue] of Object.entries(value)) {
-      if (key === "__proto__" || key === "constructor" || key === "prototype") {
-        continue;
-      }
-      const clonedValue = this.cloneCacheValue(nestedValue);
-      if (clonedValue !== undefined) {
-        clone[key] = clonedValue;
-      }
-    }
-    return clone;
+    return this.records.clonePlainRecord(value);
   }
   isCacheEntryState(value: unknown): value is CacheEntryState {
-    return value === "processed" || value === "pending_move" || value === "moved" || value === "skipped" || value === "skipped_identical";
+    return this.records.isCacheEntryState(value);
   }
   getLegacyCacheFlag(entry: CacheEntry, key: "moved" | "skipped") {
-    return (entry as Record<string, unknown>)[key] === true;
+    return this.records.getLegacyCacheFlag(entry, key);
   }
   getLegacyCacheNumber(entry: CacheEntry, key: "movedAt") {
-    const numeric = Number((entry as Record<string, unknown>)[key]);
-    return Number.isFinite(numeric) ? numeric : undefined;
+    return this.records.getLegacyCacheNumber(entry, key);
   }
   inferCacheEntryState(entry: CacheEntry): CacheEntryState {
-    if (this.isCacheEntryState(entry.state)) {
-      return entry.state;
-    }
-    if (this.getLegacyCacheFlag(entry, "moved")) {
-      return "moved";
-    }
-    if (this.getLegacyCacheFlag(entry, "skipped")) {
-      return "skipped";
-    }
-    if (entry.pendingSince !== undefined || entry.outputPath || entry.outputMtime !== undefined || entry.outputSize !== undefined) {
-      return "pending_move";
-    }
-    return "processed";
+    return this.records.inferCacheEntryState(entry);
   }
   getCacheEntryState(entry: CacheEntry): CacheEntryState {
-    return this.inferCacheEntryState(entry);
+    return this.records.getCacheEntryState(entry);
   }
   stripLegacyCacheStateFields(entry: CacheEntry) {
-    const sanitized = { ...entry } as CacheEntry & Record<string, unknown>;
-    if (sanitized.skipReason === undefined && typeof sanitized["reason"] === "string" && sanitized["reason"]) {
-      sanitized.skipReason = sanitized["reason"];
-    }
-    delete sanitized["reason"];
-    delete sanitized["skipped"];
-    delete sanitized["moved"];
-    delete sanitized["movedAt"];
-    return sanitized as CacheEntry;
+    return this.records.stripLegacyCacheStateFields(entry);
   }
   normalizeCacheEntrySkipReason(entry: CacheEntry) {
-    const legacyEntry = entry as Record<string, unknown>;
-    if (!Object.prototype.hasOwnProperty.call(legacyEntry, "reason")) {
-      return false;
-    }
-    if (entry.skipReason === undefined && typeof legacyEntry["reason"] === "string" && legacyEntry["reason"]) {
-      entry.skipReason = legacyEntry["reason"];
-    }
-    delete legacyEntry["reason"];
-    return true;
+    return this.records.normalizeCacheEntrySkipReason(entry);
   }
   normalizeCacheEntryState(entry: CacheEntry) {
-    const legacyEntry = entry as Record<string, unknown>;
-    let changed = false;
-    const state = this.inferCacheEntryState(entry);
-    if (entry.state !== state) {
-      entry.state = state;
-      changed = true;
-    }
-    const fallbackStateUpdatedAt = [
-      this.getLegacyCacheNumber(entry, "movedAt"),
-      Number(entry.pendingSince),
-      Number(entry.timestamp)
-    ].find((candidate): candidate is number => typeof candidate === "number" && Number.isFinite(candidate) && candidate > 0);
-    if (state !== "processed" && entry.stateUpdatedAt === undefined && fallbackStateUpdatedAt !== undefined) {
-      entry.stateUpdatedAt = fallbackStateUpdatedAt;
-      changed = true;
-    }
-    for (const legacyKey of ["skipped", "moved", "movedAt"]) {
-      if (Object.prototype.hasOwnProperty.call(legacyEntry, legacyKey)) {
-        delete legacyEntry[legacyKey];
-        changed = true;
-      }
-    }
-    return changed;
+    return this.records.normalizeCacheEntryState(entry);
   }
   createBrokenCacheCopySync(error: unknown, expectedRevision: string | null) {
     this.lastLoadError = error;
@@ -509,14 +305,15 @@ export class Cache {
     try {
       const syncFs = this.requireSyncFs();
       if (!syncFs.existsSync(this.cacheFile)) {
-        return true;
+        return false;
       }
       const backupPath = this.backupStore.getBrokenCacheBackupPath();
       syncFs.mkdirSync(this.ports.fs.dirnamePath(backupPath));
       syncFs.copyFileSync(this.cacheFile, backupPath, { exclusive: true });
+      if (this.getCacheRevision(syncFs.readTextSync(backupPath)) !== expectedRevision) {
+        return false;
+      }
       this.brokenCacheBackupPath = backupPath;
-      this.backupStore.cleanupOldBrokenCacheCopiesSync(this.ports.fs.dirnamePath(backupPath));
-      this.backupStore.cleanupOldBrokenCacheCopiesSync(this.ports.fs.dirnamePath(this.cacheFile));
       return this.persistPendingCacheWriteSync(
         this.serializeForDisk(this.getEmptyCacheData()),
         false,
@@ -525,7 +322,7 @@ export class Cache {
       );
     } catch (copyError) {
       console.error(getLogTag(this), "Broken cache recovery failed:", copyError);
-      return true;
+      throw copyError;
     }
   }
   async createBrokenCacheCopy(error: unknown, expectedRevision: string | null) {
@@ -534,13 +331,19 @@ export class Cache {
     this.logCacheLoadFailure(error);
     try {
       if (!await this.ports.fs.exists(this.cacheFile)) {
-        return true;
+        return false;
       }
       const backupPath = this.backupStore.getBrokenCacheBackupPath();
       await this.ports.fs.mkdir(this.ports.fs.dirnamePath(backupPath));
       await this.ports.fs.copyFile(this.cacheFile, backupPath, { exclusive: true });
+      if (this.getCacheRevision(await this.ports.fs.readText(backupPath)) !== expectedRevision) {
+        if (this.getCacheRevision(await this.readCacheRawIfPresent()) !== expectedRevision) {
+          return false;
+        }
+        throw new Error("Broken cache recovery backup does not match the original");
+      }
       this.brokenCacheBackupPath = backupPath;
-      await this.backupStore.cleanupOldBrokenCacheCopies(this.ports.fs.dirnamePath(backupPath));
+      await this.backupStore.cleanupOldBrokenCacheCopies(this.ports.fs.dirnamePath(backupPath), backupPath);
       await this.backupStore.cleanupOldBrokenCacheCopies(this.ports.fs.dirnamePath(this.cacheFile));
       return await this.writeCacheFileAtomic(this.serializeForDisk(this.getEmptyCacheData()), () => true, {
         mergeDiskEntries: false,
@@ -548,7 +351,7 @@ export class Cache {
       });
     } catch (copyError) {
       console.error(getLogTag(this), "Broken cache recovery failed:", copyError);
-      return true;
+      throw copyError;
     }
   }
   writeCacheFileSyncAtomic(data: string, options: CacheWriteOptions = {}) {
@@ -560,83 +363,23 @@ export class Cache {
     return false;
   }
   getStaleCacheTempTimestamp(fileName: string, now = Date.now()) {
-    const targetName = this.cacheFile.replace(/\\/g, "/").split("/").pop() || LEGACY_CACHE_FILE_NAME;
-    const escapedTargetName = targetName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const currentPattern = new RegExp(`^\\.?${escapedTargetName}\\.tinylocal-(?:recovery-)?(\\d+)-[a-f0-9]{32}\\.tmp$`, "i");
-    const match = CACHE_TEMP_FILE_PATTERN.exec(fileName) || currentPattern.exec(fileName);
-    const timestamp = Number(match?.[1]);
-    return Number.isFinite(timestamp) && timestamp > 0 && now - timestamp >= CACHE_TEMP_STALE_MS ? timestamp : null;
+    return this.storage.getStaleCacheTempTimestamp(fileName, now);
   }
   cleanupOrphanedTempFilesSync() {
     // The sync port has no identity-bound delete. Retain stale artifacts here;
     // the normal async startup pass removes their exact content revisions.
   }
   async cleanupOrphanedTempFiles() {
-    const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
-    const lock = await this.acquireCacheWriteLock();
-    if (!lock) {
-      return;
-    }
-    try {
-      const entries = await this.ports.fs.listNames(cacheDir).catch((error: unknown) => {
-        if (getErrorCode(error) !== "ENOENT") {
-          console.warn(getLogTag(this), "Orphan cache temp scan failed:", error);
-        }
-        return [] as string[];
-      });
-      for (const fileName of entries) {
-        if (this.getStaleCacheTempTimestamp(fileName) === null || !await this.renewAndValidateCacheWriteLock(lock)) {
-          continue;
-        }
-        try {
-          const tempPath = this.ports.fs.joinPath(cacheDir, fileName);
-          const expectedSha256 = await this.ports.hash.fileSha256Hex(tempPath);
-          const result = await this.ports.fs.removeFileIfUnchanged(tempPath, expectedSha256);
-          if (result.retainedConflictPath) {
-            console.warn(getLogTag(this), "Orphan cache temp cleanup conflict retained:", result.retainedConflictPath);
-          }
-        } catch (error) {
-          if (getErrorCode(error) !== "ENOENT") {
-            console.warn(getLogTag(this), "Orphan cache temp cleanup failed:", fileName, error);
-          }
-        }
-      }
-    } catch (error) {
-      console.warn(getLogTag(this), "Orphan cache temp cleanup failed:", error);
-    } finally {
-      await this.releaseCacheWriteLock(lock);
-    }
+    return await this.storage.cleanupOrphanedTempFiles();
   }
-  // fsync is unsupported on some network/virtual filesystems; the atomic
-  // rename still guarantees readers never observe a torn cache file. The
-  // platform port swallows those errors (LLL2-A-6 durability best effort).
   async fsyncPathBestEffort(filePath: string) {
-    await this.ports.fs.fsyncBestEffort(filePath);
+    return await this.storage.fsyncPathBestEffort(filePath);
   }
   async unlinkTempFileWithRetry(tempFile: string, expectedSha256: string, context: string) {
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        const result = await this.ports.fs.removeFileIfUnchanged(tempFile, expectedSha256);
-        if (result.removed) {
-          return true;
-        }
-        console.warn(getLogTag(this), `Temporary cache cleanup retained a changed file after ${context}:`, result.retainedConflictPath || tempFile);
-        return false;
-      } catch (error) {
-        if (getErrorCode(error) === "ENOENT") {
-          return true;
-        }
-        lastError = error;
-        await this.sleepForCacheLock(25 * (attempt + 1));
-      }
-    }
-    console.warn(getLogTag(this), `Temporary cache cleanup failed after ${context}:`, lastError);
-    return false;
+    return await this.storage.unlinkTempFileWithRetry(tempFile, expectedSha256, context);
   }
   isRetriableCacheRenameError(error: unknown) {
-    const code = getErrorCode(error);
-    return code === "EPERM" || code === "EACCES" || code === "EBUSY";
+    return this.storage.isRetriableCacheRenameError(error);
   }
   async renameCacheFileWithRetry(
     tempFile: string,
@@ -644,26 +387,7 @@ export class Cache {
     replaceOptions: ReplaceFileOptions,
     canCommit: () => Promise<boolean> = async () => true
   ) {
-    let lastError: unknown = null;
-    for (let attempt = 0; attempt < 8; attempt++) {
-      if (!await canCommit()) {
-        return false;
-      }
-      try {
-        await this.ports.fs.replaceFile(tempFile, targetFile, replaceOptions);
-        return true;
-      } catch (error) {
-        if (!this.isRetriableCacheRenameError(error)) {
-          if (!await canCommit()) {
-            return false;
-          }
-          throw error;
-        }
-        lastError = error;
-        await this.sleepForCacheLock(25 * (attempt + 1));
-      }
-    }
-    throw lastError;
+    return await this.storage.renameCacheFileWithRetry(tempFile, targetFile, replaceOptions, canCommit);
   }
   persistPendingCacheWriteSync(
     data: string,
@@ -672,365 +396,132 @@ export class Cache {
     expectedRevision: string | null,
     acceptedRevisions: Array<string | null> = [expectedRevision]
   ) {
-    const syncFs = this.requireSyncFs();
-    const createdAt = Date.now();
-    const finalPath = this.getPendingCacheWritePath(createdAt, randomHexSuffixSync());
-    const stagedPath = `${finalPath}.stage-${randomHexSuffixSync()}`;
-    const payload: PendingCacheWrite = {
-      version: 1,
-      ownerId: this.cacheLockOwnerId,
-      createdAt,
-      mergeDiskEntries,
-      existingEntriesOnly,
-      expectedRevision,
-      acceptedRevisions: [...new Set([expectedRevision, ...acceptedRevisions])],
-      data
-    };
-    try {
-      syncFs.writeTextSync(stagedPath, JSON.stringify(payload));
-      syncFs.fsyncBestEffortSync(stagedPath);
-      syncFs.replaceFileSync(stagedPath, finalPath);
-      return true;
-    } catch (error) {
-      // No sync conditional-delete primitive exists. Retain a possibly partial
-      // stage instead of deleting a path that another process may have replaced.
-      console.error(getLogTag(this), "Pending cache journal publication failed:", error);
-      return false;
-    }
+    return this.storage.persistPendingCacheWriteSync(data, mergeDiskEntries, existingEntriesOnly, expectedRevision, acceptedRevisions);
   }
   async writeCacheFileAtomic(data: string, shouldCommit: () => boolean = () => true, options: CacheWriteOptions = {}) {
-    const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
-    await this.ports.fs.mkdir(cacheDir);
-    const processTextAtomically = this.ports.fs.processTextAtomically;
-    if (processTextAtomically) {
-      if (!shouldCommit()) {
-        return false;
-      }
-      const initialData = this.serializeForDisk(this.getEmptyCacheData());
-      const existedBefore = await this.ports.fs.exists(this.cacheFile);
-      let committed = false;
-      await processTextAtomically(this.cacheFile, initialData, (currentData) => {
-        if (!shouldCommit()) {
-          return currentData;
-        }
-        if (Object.prototype.hasOwnProperty.call(options, "expectedRevision")) {
-          const revisionMatches = options.expectedRevision === null
-            ? !existedBefore && currentData === initialData
-            : options.expectedRevision === this.getCacheRevision(currentData);
-          if (!revisionMatches) {
-            return currentData;
-          }
-        }
-        const finalData = options.mergeDiskEntries
-          ? this.buildMergedCachePayload(data, currentData, options.existingEntriesOnly === true)
-          : data;
-        if (options.requiredEntryMutation && !this.cachePayloadContainsRequiredMutation(finalData, options.requiredEntryMutation)) {
-          return currentData;
-        }
-        committed = true;
-        return finalData;
-      });
-      return committed;
-    }
-    const lock = await this.acquireCacheWriteLock();
-    if (!lock) {
-      return false;
-    }
-    const randomSuffix = await randomHexSuffix();
-    const tempFile = getCacheTempFilePath(this.ports.fs, this.cacheFile, this.ports.runtime.instanceId, Date.now(), randomSuffix);
-    let tempFileSha256 = this.ports.hash.sha256Hex(data);
-    try {
-      if (!shouldCommit()) {
-        return false;
-      }
-      const observedRawData = await this.readCacheRawIfPresent();
-      if (!this.cacheRevisionMatches(options, observedRawData)) {
-        return false;
-      }
-      const finalData = options.mergeDiskEntries
-        ? this.buildMergedCachePayload(
-            data,
-            observedRawData ?? this.serializeForDisk(this.getEmptyCacheData()),
-            options.existingEntriesOnly === true
-          )
-        : data;
-      const finalDataSha256 = this.ports.hash.sha256Hex(finalData);
-      tempFileSha256 = finalDataSha256;
-      if (options.requiredEntryMutation && !this.cachePayloadContainsRequiredMutation(finalData, options.requiredEntryMutation)) {
-        return false;
-      }
-      await this.ports.fs.writeText(tempFile, finalData);
-      if (!shouldCommit()) {
-        await this.unlinkTempFileWithRetry(tempFile, finalDataSha256, "cancelled commit");
-        return false;
-      }
-      // LLL2-A-6: flush temp contents to disk before the rename so a power loss
-      // immediately after rename cannot surface a zero-length / torn cache file.
-      await this.fsyncPathBestEffort(tempFile);
-      if (!shouldCommit()
-        || !await this.renewAndValidateCacheWriteLock(lock)
-        || this.getCacheRevision(await this.readCacheRawIfPresent()) !== this.getCacheRevision(observedRawData)) {
-        await this.unlinkTempFileWithRetry(tempFile, finalDataSha256, "lost lease or cache revision");
-        return false;
-      }
-      const observedRevision = this.getCacheRevision(observedRawData);
-      const committed = await this.renameCacheFileWithRetry(
-        tempFile,
-        this.cacheFile,
-        {
-          ...(observedRevision ? { expectedTargetSha256: observedRevision } : {}),
-          expectedTargetMissing: observedRevision === null,
-          allowMissingTarget: observedRevision === null,
-          expectedStagedSha256: finalDataSha256,
-          canCommit: shouldCommit
-        },
-        async () => shouldCommit()
-          && await this.renewAndValidateCacheWriteLock(lock)
-          && this.getCacheRevision(await this.readCacheRawIfPresent()) === observedRevision
-      );
-      if (!committed) {
-        await this.unlinkTempFileWithRetry(tempFile, finalDataSha256, "lost commit fence");
-      }
-      return committed;
-    } catch (error) {
-      await this.unlinkTempFileWithRetry(tempFile, tempFileSha256, "failed atomic write");
-      throw error;
-    } finally {
-      await this.releaseCacheWriteLock(lock);
-    }
+    return await this.storage.writeCacheFileAtomic(data, shouldCommit, options);
   }
   getPendingCacheWritePath(createdAt: number, randomSuffix: string) {
-    return this.ports.fs.joinPath(
-      this.ports.fs.dirnamePath(this.cacheFile),
-      `.tinyLocal-cache-pending-${this.ports.runtime.instanceId}-${createdAt}-${randomSuffix}.json`
-    );
+    return this.storage.getPendingCacheWritePath(createdAt, randomSuffix);
   }
   parsePendingCacheWrite(fileName: string, rawData: string): PendingCacheWrite | null {
-    const match = PENDING_CACHE_FILE_PATTERN.exec(fileName);
-    if (!match) {
-      return null;
-    }
-    try {
-      const parsed: unknown = JSON.parse(rawData);
-      if (!this.isPlainRecord(parsed)) {
-        return null;
-      }
-      const createdAt = Number(parsed["createdAt"]);
-      const expectedRevision = parsed["expectedRevision"];
-      const data = parsed["data"];
-      const ownerId = parsed["ownerId"];
-      const mergeDiskEntries = parsed["mergeDiskEntries"];
-      const rawExistingEntriesOnly = parsed["existingEntriesOnly"];
-      const existingEntriesOnly = rawExistingEntriesOnly === undefined ? false : rawExistingEntriesOnly;
-      const rawAcceptedRevisions = parsed["acceptedRevisions"];
-      const acceptedRevisions = rawAcceptedRevisions === undefined ? [expectedRevision] : rawAcceptedRevisions;
-      if (parsed["version"] !== 1
-        || createdAt !== Number(match[1])
-        || !Number.isFinite(createdAt) || createdAt <= 0
-        || typeof ownerId !== "string" || !ownerId
-        || typeof mergeDiskEntries !== "boolean"
-        || typeof existingEntriesOnly !== "boolean"
-        || typeof data !== "string"
-        || !Array.isArray(acceptedRevisions)
-        || acceptedRevisions.length === 0
-        || acceptedRevisions.some((revision) => revision !== null && (typeof revision !== "string" || !/^[a-f0-9]{64}$/i.test(revision)))
-        || (expectedRevision !== null && (typeof expectedRevision !== "string" || !/^[a-f0-9]{64}$/i.test(expectedRevision)))) {
-        return null;
-      }
-      // Validate the snapshot now; malformed journals remain for diagnosis and
-      // never reach the authoritative cache path.
-      this.normalizeCacheData(JSON.parse(data));
-      return {
-        version: 1,
-        ownerId,
-        createdAt,
-        mergeDiskEntries,
-        existingEntriesOnly,
-        expectedRevision,
-        acceptedRevisions: [...new Set(acceptedRevisions as Array<string | null>)],
-        data
-      };
-    } catch (error) {
-      void error;
-      return null;
-    }
+    return this.storage.parsePendingCacheWrite(fileName, rawData);
   }
   pendingRevisionMatches(pending: PendingCacheWrite, revision: string | null) {
-    return pending.acceptedRevisions.includes(revision);
+    return this.storage.pendingRevisionMatches(pending, revision);
   }
   async recoverPendingCacheWrites() {
-    const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
-    let fileNames: string[];
-    try {
-      fileNames = (await this.ports.fs.listNames(cacheDir)).filter((name) => PENDING_CACHE_FILE_PATTERN.test(name)).sort();
-    } catch (error) {
-      if (getErrorCode(error) !== "ENOENT") {
-        console.warn(getLogTag(this), "Pending cache journal scan failed:", error);
-      }
-      return;
-    }
-    for (const fileName of fileNames) {
-      try {
-        const journalPath = this.ports.fs.joinPath(cacheDir, fileName);
-        const journalData = await this.ports.fs.readText(journalPath);
-        const journalSha256 = this.ports.hash.sha256Hex(journalData);
-        const pending = this.parsePendingCacheWrite(fileName, journalData);
-        if (!pending) {
-          console.warn(getLogTag(this), "Invalid pending cache journal retained:", fileName);
-          continue;
-        }
-        const currentRevision = this.getCacheRevision(await this.readCacheRawIfPresent());
-        if (!pending.mergeDiskEntries && !this.pendingRevisionMatches(pending, currentRevision)) {
-          await this.ports.fs.removeFileIfUnchanged(journalPath, journalSha256);
-          continue;
-        }
-        const committed = await this.writeCacheFileAtomic(pending.data, () => true, {
-          mergeDiskEntries: pending.mergeDiskEntries,
-          existingEntriesOnly: pending.existingEntriesOnly,
-          ...(!pending.mergeDiskEntries ? { expectedRevision: currentRevision } : {})
-        });
-        if (committed) {
-          await this.ports.fs.removeFileIfUnchanged(journalPath, journalSha256);
-          continue;
-        }
-        if (!pending.mergeDiskEntries && !this.pendingRevisionMatches(pending, this.getCacheRevision(await this.readCacheRawIfPresent()))) {
-          await this.ports.fs.removeFileIfUnchanged(journalPath, journalSha256);
-        }
-      } catch (error) {
-        if (getErrorCode(error) === "ENOENT") {
-          continue;
-        }
-        console.warn(getLogTag(this), "Pending cache journal recovery deferred:", fileName, error);
-      }
-      break;
-    }
+    return await this.storage.recoverPendingCacheWrites();
   }
-  loadCacheSync(retryCount = 0): void {
-    void retryCount;
+  validateStoredCache(parsed: unknown, label = "Cache") {
+    return this.records.validateStoredCache(parsed, label);
+  }
+  private prepareStoredCache(parsed: unknown) {
+    const stored = this.validateStoredCache(parsed);
+    const migrated = this.normalizeCacheData(stored);
+    const promotedLegacy = this.migrateLegacyProcessedEntries(migrated.data);
+    return {
+      data: migrated.data,
+      changed: stored["version"] !== this.CACHE_VERSION || migrated.changed || promotedLegacy
+    };
+  }
+  loadCacheSync() {
     this.lastLoadError = null;
     this.brokenCacheBackupPath = null;
-    let observedRevision: string | null = null;
-    try {
-      const syncFs = this.requireSyncFs();
-      const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
-      if (!syncFs.existsSync(cacheDir)) {
-        syncFs.mkdirSync(cacheDir);
-      }
-      this.cleanupOrphanedTempFilesSync();
-      this.recoverPendingCacheWritesSync();
-      if (!syncFs.existsSync(this.cacheFile)) {
-        const initialCache = this.getEmptyCacheData();
-        this.cacheData = initialCache;
-        if (!this.persistPendingCacheWriteSync(this.serializeForDisk(initialCache), false, false, null)) {
-          console.warn(getLogTag(this), "Initial cache snapshot could not be preserved for async recovery");
-        }
-      }
-      if (syncFs.existsSync(this.cacheFile)) {
-        const data = syncFs.readTextSync(this.cacheFile);
-        observedRevision = this.getCacheRevision(data);
-        const parsed: unknown = JSON.parse(data);
-        const migrated = this.normalizeCacheData(parsed);
-        const promotedLegacy = this.migrateLegacyProcessedEntries(migrated.data);
-        const version = this.isPlainRecord(parsed) ? parsed["version"] : undefined;
-        const shouldPersistMigration = version !== this.CACHE_VERSION || migrated.changed || promotedLegacy;
-        if (shouldPersistMigration) {
-          this.createBackupSync();
-        }
-        this.cacheData = migrated.data;
-        if (shouldPersistMigration) {
-          if (!this.persistPendingCacheWriteSync(this.serializeForDisk(), false, false, observedRevision)) {
-            console.warn(getLogTag(this), "Migrated cache snapshot could not be preserved for async recovery");
-          }
-        }
-      }
-    } catch (error) {
-      this.createBrokenCacheCopySync(error, observedRevision);
-      this.cacheData = this.getEmptyCacheData();
-    }
-  }
-  recoverPendingCacheWritesSync() {
     const syncFs = this.requireSyncFs();
     const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
     if (!syncFs.existsSync(cacheDir)) {
+      syncFs.mkdirSync(cacheDir);
+    }
+    this.cleanupOrphanedTempFilesSync();
+    this.recoverPendingCacheWritesSync();
+    if (!syncFs.existsSync(this.cacheFile)) {
+      const initialCache = this.getEmptyCacheData();
+      this.cacheData = initialCache;
+      if (!this.persistPendingCacheWriteSync(this.serializeForDisk(initialCache), false, false, null)) {
+        console.warn(getLogTag(this), "Initial cache snapshot could not be preserved for async recovery");
+      }
       return;
     }
-    const fileNames = syncFs.listNamesSync(cacheDir).filter((name) => PENDING_CACHE_FILE_PATTERN.test(name)).sort();
-    for (const fileName of fileNames) {
-      try {
-        const journalPath = this.ports.fs.joinPath(cacheDir, fileName);
-        const pending = this.parsePendingCacheWrite(fileName, syncFs.readTextSync(journalPath));
-        if (!pending) {
-          console.warn(getLogTag(this), "Invalid pending cache journal retained:", fileName);
-          continue;
-        }
-        const currentRevision = this.getCacheRevision(this.readCacheRawIfPresentSync());
-        if (!pending.mergeDiskEntries && !this.pendingRevisionMatches(pending, currentRevision)) {
-          continue;
-        }
-        const committed = this.writeCacheFileSyncAtomic(pending.data, {
-          mergeDiskEntries: pending.mergeDiskEntries,
-          existingEntriesOnly: pending.existingEntriesOnly,
-          ...(!pending.mergeDiskEntries ? { expectedRevision: currentRevision } : {})
-        });
-        if (committed) {
-          continue;
-        }
-      } catch (error) {
-        if (getErrorCode(error) === "ENOENT") {
-          continue;
-        }
-        console.warn(getLogTag(this), "Pending cache journal recovery deferred:", fileName, error);
+    const data = syncFs.readTextSync(this.cacheFile);
+    const observedRevision = this.getCacheRevision(data);
+    let parsed: unknown;
+    try {
+      parsed = this.parseCacheJson(data);
+    } catch (error) {
+      if (!this.createBrokenCacheCopySync(error, observedRevision)) {
+        throw new Error("Broken cache recovery could not be verified", { cause: error });
       }
-      break;
+      this.cacheData = this.getEmptyCacheData();
+      return;
     }
+    const migrated = this.prepareStoredCache(parsed);
+    if (migrated.changed) {
+      if (!this.createBackupSync(data)) {
+        throw new Error("Cache migration stopped because the backup failed");
+      }
+      if (!this.persistPendingCacheWriteSync(this.serializeForDisk(migrated.data), false, false, observedRevision)) {
+        throw new Error("Migrated cache snapshot could not be preserved for async recovery");
+      }
+    }
+    this.cacheData = migrated.data;
+  }
+  recoverPendingCacheWritesSync() {
+    return this.storage.recoverPendingCacheWritesSync();
   }
   async loadCache(retryCount = 0): Promise<void> {
     this.lastLoadError = null;
     this.brokenCacheBackupPath = null;
-    let observedRevision: string | null = null;
-    try {
-      const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
-      await this.ports.fs.mkdir(cacheDir);
-      await this.cleanupOrphanedTempFiles();
-      await this.recoverPendingCacheWrites();
-      const exists = await this.ports.fs.exists(this.cacheFile);
-      if (!exists) {
-        const initialCache = this.getEmptyCacheData();
-        const created = await this.writeCacheFileAtomic(this.serializeForDisk(initialCache), () => true, {
-          mergeDiskEntries: false,
-          expectedRevision: null
-        });
-        if (!created && retryCount < 2) {
-          return await this.loadCache(retryCount + 1);
-        }
-      }
-      const data = await this.ports.fs.readText(this.cacheFile);
-      observedRevision = this.getCacheRevision(data);
-      const parsed: unknown = JSON.parse(data);
-      const migrated = this.normalizeCacheData(parsed);
-      const promotedLegacy = this.migrateLegacyProcessedEntries(migrated.data);
-      const version = this.isPlainRecord(parsed) ? parsed["version"] : undefined;
-      const shouldPersistMigration = version !== this.CACHE_VERSION || migrated.changed || promotedLegacy;
-      if (shouldPersistMigration) {
-        await this.createBackup();
-      }
-      this.cacheData = migrated.data;
-      if (shouldPersistMigration) {
-        const persisted = await this.writeCacheFileAtomic(this.serializeForDisk(), () => true, {
-          mergeDiskEntries: false,
-          expectedRevision: observedRevision
-        });
-        if (!persisted && retryCount < 2) {
-          return await this.loadCache(retryCount + 1);
-        }
-      }
-    } catch (error) {
-      const recovered = await this.createBrokenCacheCopy(error, observedRevision);
-      if (!recovered && retryCount < 2) {
+    const cacheDir = this.ports.fs.dirnamePath(this.cacheFile);
+    await this.ports.fs.mkdir(cacheDir);
+    await this.cleanupOrphanedTempFiles();
+    await this.recoverPendingCacheWrites();
+    if (!await this.ports.fs.exists(this.cacheFile)) {
+      const initialCache = this.getEmptyCacheData();
+      const created = await this.writeCacheFileAtomic(this.serializeForDisk(initialCache), () => true, {
+        mergeDiskEntries: false,
+        expectedRevision: null
+      });
+      if (!created && retryCount < 2) {
         return await this.loadCache(retryCount + 1);
       }
-      this.cacheData = this.getEmptyCacheData();
     }
+    const data = await this.ports.fs.readText(this.cacheFile);
+    const observedRevision = this.getCacheRevision(data);
+    let parsed: unknown;
+    try {
+      parsed = this.parseCacheJson(data);
+    } catch (error) {
+      const recovered = await this.createBrokenCacheCopy(error, observedRevision);
+      if (!recovered) {
+        if (retryCount < 2) {
+          return await this.loadCache(retryCount + 1);
+        }
+        throw new Error("Cache changed during recovery", { cause: error });
+      }
+      this.cacheData = this.getEmptyCacheData();
+      return;
+    }
+    const migrated = this.prepareStoredCache(parsed);
+    if (migrated.changed) {
+      if (!await this.createBackup(data)) {
+        if (retryCount < 2 && this.getCacheRevision(await this.readCacheRawIfPresent()) !== observedRevision) {
+          return await this.loadCache(retryCount + 1);
+        }
+        throw new Error("Cache migration stopped because the backup failed");
+      }
+      const persisted = await this.writeCacheFileAtomic(this.serializeForDisk(migrated.data), () => true, {
+        mergeDiskEntries: false,
+        expectedRevision: observedRevision
+      });
+      if (!persisted) {
+        if (retryCount < 2) {
+          return await this.loadCache(retryCount + 1);
+        }
+        throw new Error("Cache migration could not be committed");
+      }
+    }
+    this.cacheData = migrated.data;
   }
   setSaveCacheTimeout(callback: () => void, delay: number) {
     return window.setTimeout(callback, delay);
@@ -1045,7 +536,7 @@ export class Cache {
     if (!this.isAcceptingWrites()) {
       return false;
     }
-    if (options.requiredEntryMutation) {
+    if (options.requiredEntryMutation || options.expectedRevision !== undefined) {
       if (this.saveCachePromise) {
         await this.flushPendingCacheSave();
       }
@@ -1334,151 +825,49 @@ export class Cache {
     const vaultRelativePath = this.normalizeVaultPath(filePath);
     return vaultRelativePath;
   }
-  async getOutputMetadata(outputPath: string | null | undefined) {
-    try {
-      if (!outputPath) {
-        return null;
-      }
-      const fullPath = this.resolveVaultPath(outputPath);
-      if (!fullPath) {
-        return null;
-      }
-      const stats = await this.ports.fs.stat(fullPath);
-      if (!stats) {
-        return null;
-      }
-      return {
-        outputPath: this.normalizeVaultPath(outputPath),
-        outputMtime: this.normalizeMtime(stats.mtimeMs),
-        outputSize: stats.size
-      };
-    } catch {
-      return null;
-    }
+  getOutputMetadata(outputPath: string | null | undefined) {
+    return this.freshness.getOutputMetadata(outputPath);
   }
-  buildCacheKey(filePath: string, md5 = "", mtime: unknown) {
+  buildCacheKey(filePath: string, md5 = "", mtime: unknown, storedKey?: string) {
     const resolvedMtime = this.resolveSourceMtime(mtime);
     if (resolvedMtime === null) {
       throw new Error(`Cannot build cache key without real mtime: ${filePath}`);
     }
     const normalizedPath = this.normalizeVaultPath(filePath);
-    const fingerprint = `${normalizeVaultPathForComparison(normalizedPath)}\n${md5 || ""}\n${resolvedMtime}`;
-    return `v2:${this.ports.hash.sha256Hex(fingerprint)}`;
+    const hashPath = (path: string) => {
+      const fingerprint = `${path}\n${md5 || ""}\n${resolvedMtime}`;
+      return `v2:${this.ports.hash.sha256Hex(fingerprint)}`;
+    };
+    const localPath = normalizeVaultPathForComparison(normalizedPath);
+    const localKey = hashPath(localPath);
+    // A v2 deletion refers to the writer's hash, even on a host with different case rules.
+    // During load only the serialized key is authoritative. On writes reuse an exact path.
+    const matches = (key: string) => storedKey === undefined
+      ? this.cacheData.entries[key]?.path === normalizedPath
+      : storedKey === key;
+    if (matches(localKey)) {
+      return localKey;
+    }
+    const otherPath = localPath === normalizedPath ? normalizedPath.toLowerCase() : normalizedPath;
+    if (otherPath !== localPath) {
+      const otherKey = hashPath(otherPath);
+      if (matches(otherKey)) {
+        return otherKey;
+      }
+    }
+    if (storedKey === undefined) {
+      this.records.checkCacheKeyPath(this.cacheData.entries[localKey], normalizedPath);
+    }
+    return localKey;
   }
   parseLegacyCacheKey(cacheKey: string) {
-    const key = String(cacheKey || "");
-    if (!key || key.startsWith("v2:")) {
-      return { path: "", md5: "", mtime: undefined };
-    }
-    const md5Match = key.match(/^(.*):([a-f0-9]{32}):(\d+(?:\.\d+)?)$/i);
-    if (md5Match) {
-      return {
-        path: md5Match[1],
-        md5: md5Match[2],
-        mtime: this.normalizeMtime(md5Match[3])
-      };
-    }
-    const fallbackMtimeMatch = key.match(/^(.*):(\d{12,})$/);
-    if (fallbackMtimeMatch) {
-      return {
-        path: fallbackMtimeMatch[1],
-        md5: "",
-        mtime: this.normalizeMtime(fallbackMtimeMatch[2])
-      };
-    }
-    return { path: key, md5: "", mtime: undefined };
+    return this.records.parseLegacyCacheKey(cacheKey);
   }
   getEntryPath(cacheKey: string, entry: CacheEntry | null = null) {
-    const entryPath = entry?.path;
-    if (entryPath) {
-      return this.normalizeVaultPath(entryPath);
-    }
-    return this.normalizeVaultPath(this.parseLegacyCacheKey(cacheKey).path);
+    return this.records.getEntryPath(cacheKey, entry);
   }
   normalizeCacheData(parsed: unknown) {
-    const baseData = this.isPlainRecord(parsed) ? this.clonePlainRecord(parsed) : {};
-    const parsedEntries = this.isPlainRecord(parsed) ? parsed["entries"] : undefined;
-    const sourceEntries = this.isPlainRecord(parsedEntries) ? parsedEntries : {};
-    const parsedTombstones = this.isPlainRecord(parsed) ? parsed["tombstones"] : undefined;
-    const sourceTombstones = this.isPlainRecord(parsedTombstones) ? parsedTombstones : {};
-    const entries: Record<string, CacheEntry> = {};
-    const tombstones: Record<string, CacheMutationRevision> = {};
-    let changed = false;
-    if (this.isPlainRecord(parsed) && parsed["entries"] !== undefined && !this.isPlainRecord(parsed["entries"])) {
-      changed = true;
-      console.warn(getLogTag(this), `cache.entries has invalid type (${Array.isArray(parsed["entries"]) ? "array" : typeof parsed["entries"]}); using empty entries`);
-    }
-    for (const [cacheKey, rawEntry] of Object.entries(sourceEntries)) {
-      if (!this.isPlainRecord(rawEntry)) {
-        changed = true;
-        console.warn(getLogTag(this), `cache entry has invalid type (${Array.isArray(rawEntry) ? "array" : typeof rawEntry}); skipping ${cacheKey}`);
-        continue;
-      }
-      const entry = this.clonePlainRecord(rawEntry) as CacheEntry;
-      if (entry.mutationRevision !== undefined) {
-        const mutationRevision = this.getMutationRevision(entry.mutationRevision);
-        if (mutationRevision) {
-          entry.mutationRevision = mutationRevision;
-        } else {
-          delete entry.mutationRevision;
-          changed = true;
-        }
-      }
-      if (this.getLegacyCacheFlag(entry, "skipped") && (!this.hasFiniteNumber(entry.sourceMtime) || !this.hasNonNegativeSize(entry.sourceSize))) {
-        changed = true;
-        continue;
-      }
-      const entryPath = this.getEntryPath(cacheKey, entry);
-      if (entryPath && entry.path !== entryPath) {
-        entry.path = entryPath;
-        changed = true;
-      }
-      if (this.normalizeCacheEntryState(entry)) {
-        changed = true;
-      }
-      if (this.normalizeCacheEntrySkipReason(entry)) {
-        changed = true;
-      }
-      const parsedKey = this.parseLegacyCacheKey(cacheKey);
-      const md5 = entry.md5 || parsedKey.md5 || "";
-      const mtime = entry.sourceMtime ?? entry.mtime ?? (parsedKey.mtime ? parsedKey.mtime : undefined);
-      const normalizedCacheKey = entryPath && mtime !== undefined ? this.buildCacheKey(entryPath, md5, mtime) : cacheKey;
-      if (normalizedCacheKey !== cacheKey) {
-        changed = true;
-      }
-      const existingEntry = entries[normalizedCacheKey];
-      if (existingEntry && this.compareEntryMutations(existingEntry, entry) >= 0) {
-        continue;
-      }
-      entries[normalizedCacheKey] = entry;
-    }
-    if (parsedTombstones !== undefined && !this.isPlainRecord(parsedTombstones)) {
-      changed = true;
-    }
-    for (const [cacheKey, rawRevision] of Object.entries(sourceTombstones)) {
-      const revision = this.getMutationRevision(rawRevision);
-      if (!revision) {
-        changed = true;
-        continue;
-      }
-      tombstones[cacheKey] = revision;
-      const entry = entries[cacheKey];
-      const entryRevision = entry ? this.getMutationRevision(entry.mutationRevision) : null;
-      if (!entryRevision || this.compareMutationRevisions(revision, entryRevision) >= 0) {
-        delete entries[cacheKey];
-      } else {
-        delete tombstones[cacheKey];
-      }
-    }
-    return {
-      changed,
-      data: {
-        ...baseData,
-        entries,
-        tombstones,
-        version: this.CACHE_VERSION
-      }
-    };
+    return this.records.normalizeCacheData(parsed);
   }
   migrateLegacyProcessedEntries(data: CacheData) {
     let changed = false;
@@ -1531,15 +920,13 @@ export class Cache {
     if (!oldNormalized || !newNormalized || oldNormalized === newNormalized) {
       return true;
     }
+    const matches = this.getEntriesForPath(oldNormalized);
+    if (!matches.length) return true;
     const previousData = this.cacheData;
     let changed = false;
-    const nextEntries: Record<string, CacheEntry> = {};
+    const nextEntries = { ...previousData.entries };
     const nextTombstones = { ...this.getCacheTombstones(previousData) };
-    for (const [cacheKey, entry] of this.getCachePathEntries()) {
-      if (!vaultPathsEqual(this.getEntryPath(cacheKey, entry), oldNormalized)) {
-        nextEntries[cacheKey] = entry;
-        continue;
-      }
+    for (const [cacheKey, entry] of matches) {
       const nextEntry: CacheEntry = {
         ...entry,
         path: newNormalized
@@ -1552,11 +939,11 @@ export class Cache {
       }
       if (mtime === undefined) {
         console.warn(getLogTag(this), `Cannot rename cache entry without mtime: ${oldNormalized} -> ${newNormalized}`);
-        nextEntries[cacheKey] = entry;
         continue;
       }
       const nextKey = this.buildCacheKey(newNormalized, md5, mtime);
       nextEntry.mutationRevision = this.nextMutationRevision(entry, nextEntries[nextKey], nextTombstones[nextKey]);
+      delete nextEntries[cacheKey];
       nextEntries[nextKey] = nextEntry;
       nextTombstones[cacheKey] = this.nextMutationRevision(entry, nextTombstones[cacheKey]);
       delete nextTombstones[nextKey];
@@ -1575,7 +962,7 @@ export class Cache {
     };
     const writtenSignature = this.serializeForDisk(writtenData);
     this.cacheData = writtenData;
-    if (!await this.saveCache({ mergeDiskEntries: false, authoritative: true })) {
+    if (!await this.saveCache({ mergeDiskEntries: true })) {
       if (this.cacheData === writtenData && this.serializeForDisk() === writtenSignature) {
         this.cacheData = previousData;
       }
@@ -1585,58 +972,44 @@ export class Cache {
     return true;
   }
   getEntriesByPathMap() {
-    const map = new Map<string, CachePathEntries>();
-    for (const [cacheKey, entry] of this.getCachePathEntries()) {
-      const filePath = this.getEntryPath(cacheKey, entry);
-      if (!filePath) {
-        continue;
-      }
-      const pathKey = normalizeVaultPathForComparison(filePath);
-      if (!map.has(pathKey)) {
-        map.set(pathKey, []);
-      }
-      map.get(pathKey)!.push([cacheKey, entry]);
-    }
-    return map;
+    return new Map(this.pathIndex.current());
+  }
+  get entryRevision() {
+    return this.pathIndex.revision;
+  }
+  getSourcePathsForOutput(path: string) {
+    return this.pathIndex.sourcesForOutput(path);
+  }
+  getOutputsUnderFolders(folders: string[]) {
+    return this.pathIndex.outputsUnderFolders(folders);
   }
   getEntriesForPathFromMap(filePath: string, entriesByPath: Map<string, CachePathEntries>): CachePathEntries {
-    const pathKey = normalizeVaultPathForComparison(this.normalizeVaultPath(filePath));
-    return entriesByPath.get(pathKey) || [];
+    const normalized = this.normalizeVaultPath(filePath);
+    const entries = entriesByPath.get(normalizeVaultPathForComparison(normalized)) || [];
+    const first = entries[0];
+    if (first && entries.length > 1) {
+      const firstPath = this.getEntryPath(first[0], first[1]);
+      if (entries.some(([key, entry]) => this.getEntryPath(key, entry) !== firstPath)) {
+        // Distinct files on a synced case-sensitive device can share a local lookup key.
+        return entries.filter(([key, entry]) => this.getEntryPath(key, entry) === normalized);
+      }
+    }
+    return entries;
   }
   getEntriesForPath(filePath: string): CachePathEntries {
-    return this.getEntriesForPathFromMap(filePath, this.getEntriesByPathMap());
+    return this.getEntriesForPathFromMap(filePath, this.pathIndex.current());
   }
   sortEntriesByTimestamp(entries: CachePathEntries): CachePathEntries {
     return [...entries].sort((left, right) => Number(right[1]?.timestamp || 0) - Number(left[1]?.timestamp || 0));
   }
   getEntryMutationTime(entry: CacheEntry) {
-    const candidates = [
-      entry.timestamp,
-      entry.stateUpdatedAt,
-      this.getLegacyCacheNumber(entry, "movedAt"),
-      entry.pendingSince,
-      entry.outputMtime,
-      entry.processedMtime,
-      entry.sourceMtime,
-      entry.mtime
-    ];
-    let newest = 0;
-    for (const candidate of candidates) {
-      const numeric = Number(candidate);
-      if (Number.isFinite(numeric) && numeric > newest) {
-        newest = numeric;
-      }
-    }
-    return newest;
+    return this.records.getEntryMutationTime(entry);
   }
   getEntryLastAccessTime(entry: CacheEntry) {
-    const lastAccessMs = Number(entry.lastAccessMs);
-    return Number.isFinite(lastAccessMs) && lastAccessMs > 0 ? lastAccessMs : 0;
+    return this.records.getEntryLastAccessTime(entry);
   }
   getEntryMutationSignature(entry: CacheEntry) {
-    const mutationFields = { ...entry };
-    delete mutationFields.lastAccessMs;
-    return JSON.stringify(mutationFields);
+    return this.records.getEntryMutationSignature(entry);
   }
   rollbackEntryMutationIfCurrent(
     cacheKey: string,
@@ -1651,11 +1024,11 @@ export class Cache {
     }
     if (previousEntry) {
       const lastAccessMs = Math.max(this.getEntryLastAccessTime(previousEntry), this.getEntryLastAccessTime(currentEntry));
-      this.cacheData.entries[cacheKey] = lastAccessMs > this.getEntryLastAccessTime(previousEntry)
+      this.pathIndex.write(cacheKey, lastAccessMs > this.getEntryLastAccessTime(previousEntry)
         ? { ...previousEntry, lastAccessMs }
-        : previousEntry;
+        : previousEntry);
     } else {
-      delete this.cacheData.entries[cacheKey];
+      this.pathIndex.write(cacheKey, undefined);
     }
     const tombstones = (this.cacheData.tombstones ??= {});
     if (previousTombstone) {
@@ -1695,7 +1068,7 @@ export class Cache {
       return;
     }
     if (previousEntry) {
-      this.cacheData.entries[cacheKey] = previousEntry;
+      this.pathIndex.write(cacheKey, previousEntry);
     }
     const tombstones = (this.cacheData.tombstones ??= {});
     if (previousTombstone) {
@@ -1703,9 +1076,6 @@ export class Cache {
     } else {
       delete tombstones[cacheKey];
     }
-  }
-  getEntryRetentionTime(entry: CacheEntry) {
-    return Math.max(this.getEntryMutationTime(entry), this.getEntryLastAccessTime(entry));
   }
   hasFiniteNumber(value: unknown) {
     return value !== null && value !== undefined && Number.isFinite(Number(value));
@@ -1781,91 +1151,25 @@ export class Cache {
     ) || null;
   }
   sourceMatchesCurrentFile(entry: CacheEntry, file: CacheFileIdentity) {
-    if (!this.hasFiniteNumber(entry.sourceMtime) || !this.hasNonNegativeSize(entry.sourceSize) || !this.hasFiniteNumber(file?.stat?.mtime) || !this.hasNonNegativeSize(file?.stat?.size)) {
-      return false;
-    }
-    return this.normalizeMtime(entry.sourceMtime) === this.normalizeMtime(file.stat.mtime) && Number(entry.sourceSize) === Number(file.stat.size);
+    return this.freshness.sourceMatchesCurrentFile(entry, file);
   }
   isSha256(value: string | null | undefined): value is string {
-    return /^[a-f0-9]{64}$/i.test(value || "");
+    return this.freshness.isSha256(value);
   }
-  async fileHashMatches(filePath: string, expectedSha256: string | null | undefined) {
-    if (expectedSha256 === undefined || expectedSha256 === null || expectedSha256 === "") {
-      return true;
-    }
-    if (!this.isSha256(expectedSha256)) {
-      return false;
-    }
-    const normalizedPath = this.normalizeVaultPath(filePath);
-    if (!normalizedPath) {
-      return false;
-    }
-    try {
-      const actualSha256 = await this.ports.fs.runBufferedOperation(async (token) =>
-        await this.ports.hash.fileSha256Hex(normalizedPath, token)
-      );
-      return actualSha256.toLowerCase() === expectedSha256.toLowerCase();
-    } catch (error) {
-      console.warn(getLogTag(this), "Cache content-identity check failed:", normalizedPath, error);
-      return false;
-    }
+  fileHashMatches(filePath: string, expectedSha256: string | null | undefined) {
+    return this.freshness.fileHashMatches(filePath, expectedSha256);
   }
   processedMatchesCurrentFile(entry: CacheEntry, file: CacheFileIdentity) {
-    if (!this.hasFiniteNumber(entry.processedMtime) || !this.hasNonNegativeSize(entry.processedSize) || !this.hasFiniteNumber(file?.stat?.mtime) || !this.hasNonNegativeSize(file?.stat?.size)) {
-      return false;
-    }
-    return this.normalizeMtime(entry.processedMtime) === this.normalizeMtime(file.stat.mtime) && Number(entry.processedSize) === Number(file.stat.size);
+    return this.freshness.processedMatchesCurrentFile(entry, file);
   }
-  async outputMatchesEntry(entry: CacheEntry) {
-    const metadata = await this.getOutputMetadata(entry.outputPath);
-    if (!metadata) {
-      return false;
-    }
-    if (!this.hasNonNegativeSize(entry.outputSize) || !this.hasFiniteNumber(entry.outputMtime)) {
-      return false;
-    }
-    return await this.fileHashMatches(metadata.outputPath, entry.outputSha256);
+  outputMatchesEntry(entry: CacheEntry) {
+    return this.freshness.outputMatchesEntry(entry);
   }
   isLegacyEntry(entry: CacheEntry) {
-    return this.getCacheEntryState(entry) === "processed" && entry.sourceMtime === undefined && entry.sourceSize === undefined && entry.processedMtime === undefined && entry.processedSize === undefined;
+    return this.freshness.isLegacyEntry(entry);
   }
-  async entryMatchesCurrentFile(entry: CacheEntry, file: ImageFileLike) {
-    if (!entry || !file?.stat) {
-      return false;
-    }
-    const state = this.getCacheEntryState(entry);
-    switch (state) {
-      case "pending_move":
-        return this.sourceMatchesCurrentFile(entry, file)
-          && await this.fileHashMatches(file.path, entry.sourceSha256)
-          && await this.outputMatchesEntry(entry);
-      case "moved": {
-        if (!this.hasFiniteNumber(entry.processedMtime) || !this.hasNonNegativeSize(entry.processedSize)) {
-          return false;
-        }
-        if (this.isSha256(entry.outputSha256)) {
-          return await this.fileHashMatches(file.path, entry.outputSha256);
-        }
-        const hasNoOutputHash = entry.outputSha256 === undefined
-          || entry.outputSha256 === null
-          || entry.outputSha256 === "";
-        return hasNoOutputHash && this.processedMatchesCurrentFile(entry, file);
-      }
-      case "skipped":
-      case "skipped_identical":
-        return this.sourceMatchesCurrentFile(entry, file)
-          && await this.fileHashMatches(file.path, entry.sourceSha256)
-          && this.skippedSettingsMatch(entry, file);
-      case "processed":
-        if (this.processedMatchesCurrentFile(entry, file)) {
-          return await this.fileHashMatches(file.path, entry.outputSha256);
-        }
-        if (this.sourceMatchesCurrentFile(entry, file)) {
-          return await this.fileHashMatches(file.path, entry.sourceSha256);
-        }
-        return false;
-    }
-    return false;
+  entryMatchesCurrentFile(entry: CacheEntry, file: ImageFileLike) {
+    return this.freshness.entryMatchesCurrentFile(entry, file);
   }
   async getFreshEntryForFile(file: ImageFileLike): Promise<FreshCacheEntry | null> {
     if (!file?.path) {
@@ -1888,21 +1192,17 @@ export class Cache {
     }
     return null;
   }
-  async isFileAlreadyProcessed(file: ImageFileLike) {
-    return !!await this.getFreshEntryForFile(file);
+  async isFileAlreadyProcessed(file: ImageFileLike, entriesByPath?: Map<string, CachePathEntries>) {
+    if (!entriesByPath) {
+      return !!await this.getFreshEntryForFile(file);
+    }
+    return !!await this.getFreshEntryForFileFromEntries(file, this.getEntriesForPathFromMap(file.path, entriesByPath));
   }
   isSettingsSensitiveSkipReason(skipReason: string | undefined) {
-    return skipReason === "pngquant_quality_failed" || skipReason === "mozjpeg_failed" || skipReason === "compressed_not_smaller" || skipReason === "too_large";
+    return this.freshness.isSettingsSensitiveSkipReason(skipReason);
   }
   skippedSettingsMatch(entry: CacheEntry, file: ImageFileLike) {
-    if (!entry.compressionSettingsKey) {
-      return !this.isSettingsSensitiveSkipReason(entry.skipReason);
-    }
-    if (typeof this.compressionSettingsProvider !== "function") {
-      return true;
-    }
-    const currentKey = this.compressionSettingsProvider(file, entry.skipReason);
-    return entry.compressionSettingsKey === currentKey;
+    return this.freshness.skippedSettingsMatch(entry, file);
   }
   // New method: force cache refresh (skip timestamp validation)
   async forceRefreshCache() {
@@ -2163,7 +1463,7 @@ export class Cache {
       const previousEntry = this.cacheData.entries[cacheKey];
       const previousTombstone = this.cacheData.tombstones?.[cacheKey];
       this.stampEntryMutation(movedEntry, previousEntry, previousTombstone);
-      this.cacheData.entries[cacheKey] = movedEntry;
+      this.pathIndex.write(cacheKey, movedEntry);
       delete this.cacheData.tombstones?.[cacheKey];
       if (!await this.commitEntryMutation(cacheKey, movedEntry, previousEntry, previousTombstone)) {
         return false;
@@ -2254,7 +1554,7 @@ export class Cache {
       const previousEntry = this.cacheData.entries[cacheKey];
       const previousTombstone = this.cacheData.tombstones?.[cacheKey];
       this.stampEntryMutation(skippedEntry, previousEntry, previousTombstone);
-      this.cacheData.entries[cacheKey] = skippedEntry;
+      this.pathIndex.write(cacheKey, skippedEntry);
       delete this.cacheData.tombstones?.[cacheKey];
       if (!await this.commitEntryMutation(cacheKey, skippedEntry, previousEntry, previousTombstone)) {
         return false;
@@ -2300,6 +1600,9 @@ export class Cache {
     }
     return true;
   }
+  async inspectHistory(options: CacheDiagnosticsOptions = {}) {
+    return await inspectCacheHistory(this, options);
+  }
   getCacheStats() {
     const total = Object.keys(this.cacheData.entries).length;
     const size = JSON.stringify(this.cacheData).length;
@@ -2329,11 +1632,11 @@ export class Cache {
     }
     return null;
   }
-  async createBackup() {
-    await this.backupStore.createBackup();
+  async createBackup(expectedText?: string) {
+    return await this.backupStore.createBackup(expectedText);
   }
-  createBackupSync() {
-    this.backupStore.createBackupSync();
+  createBackupSync(expectedText?: string) {
+    return this.backupStore.createBackupSync(expectedText);
   }
   async cleanupOldBackups(backupDir: string) {
     await this.backupStore.cleanupOldBackups(backupDir);
@@ -2344,8 +1647,11 @@ export class Cache {
   isValidBackupFileName(fileName: string) {
     return this.backupStore.isValidBackupFileName(fileName);
   }
-  async restoreFromBackup(backupFileName: string | null = null) {
-    return await this.backupStore.restoreFromBackup(backupFileName);
+  async previewRestore(backupFileName: string) {
+    return await this.backupStore.previewRestore(backupFileName);
+  }
+  async restoreFromBackup(backupFileName: string | null = null, preview?: CacheRestorePreview) {
+    return await this.backupStore.restoreFromBackup(backupFileName, preview);
   }
   async getAvailableBackups() {
     return await this.backupStore.getAvailableBackups();

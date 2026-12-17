@@ -99,6 +99,11 @@ The automated runner records these as `skip` with `manual-device-check`; they ca
 
 - tap and long-press behavior, on-screen keyboard, scrolling, and rotation;
 - real settings controls, localized labels, action buttons, allowed-roots and folder-selector modals;
+- toggle Save resources and verify that the quality values and selected paths are unchanged after reopening;
+- preview a manual compression, cancel it, then pause and resume a second run and cancel a paused queue;
+- check the last report, pagination, folder and format totals, and the read-only history check in both orientations;
+- compare a cache backup, dismiss it without applying it, then confirm a restore in the marked test Vault;
+- review replacement paths, conflicts and backup size before moving, including hosts where free space is unavailable;
 - file/folder context menus and command-palette callback dispatch;
 - background/foreground during compression and cleanup;
 - force-stop during `prepared`, `running`, and `restoring`, followed by reload recovery;
@@ -107,9 +112,9 @@ The automated runner records these as `skip` with `manual-device-check`; they ca
 
 Run the level-1 command on both Android and iOS before treating mobile-facing changes as release-verified.
 
-The physical Android baseline was completed and verified on 2026-07-23. Do not repeat it solely to close the implementation milestone.
+The physical Android baseline was completed and verified on 2026-07-23. It covers the earlier build. Test the current review dialogs, batch controls and replacement recovery on both physical platforms before release.
 
-The following are extended stress/interoperability checks rather than prerequisites for accepting that baseline:
+Extended stress and interoperability checks include
 
 - behavior near mobile input/pixel limits under real OS memory pressure;
 - cross-device Sync delivery reordering for cache and foreign journals.
@@ -125,7 +130,7 @@ On the dedicated iPhone/iPad QA Vault:
 5. In a disposable manual fixture folder, rename `CaseProbe` to `caseprobe`, select it through the plugin folder picker, and verify that the renamed path is used without a duplicate or stale entry. Remove the fixture afterward.
 6. Send both files from `Local Image Compress QA/reports/` and state the Obsidian/iOS versions plus whether the app was backgrounded or force-quit.
 
-The automated M02/M06 checks verify the configured mobile memory/input/pixel limits on the real iOS runtime. Actual near-limit allocation or OS-termination stress remains an extended check and must not be inferred from those metadata-limit assertions.
+M02 explicitly requests codec initialization and verifies JPEG and PNG readiness. An idle vault can have no initialized workers. M02/M06 also verify the configured mobile memory, input and pixel limits. Actual near-limit allocation or OS-termination stress still requires a separate device check.
 
 ## Optional Android ADB/CDP transport
 
@@ -158,4 +163,4 @@ The existing desktop command remains independent:
 npm run qa:runtime
 ```
 
-The repository test stack verifies the 27-scenario desktop/mobile matrix, session recovery, Android transport, QA mobile bundle loading, and absence of QA tokens from production/root release bundles.
+The matrix maps 34 desktop checks to 12 mobile scenarios. M07 checks history without writing and compares a backup before restore. M08 verifies pause, resume, cancellation and skip reasons. M11 reconciles savings by folder and format. The device checklist covers the touch controls for each operation. On each device, compare the pre-run image count and savings with the values immediately after cleanup and again after resuming the app.

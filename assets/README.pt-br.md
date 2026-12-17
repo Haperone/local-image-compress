@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF e AVIF são ignorados intencionalmente nesta versão p
 | Qualidade JPEG | Qualidade da compressão JPEG | 1-95 | `85` |
 | Raízes permitidas | Caminhos relativos onde a compressão é permitida. Vazio = cofre inteiro | lista de strings | vazio |
 | Pasta de saída | Pasta onde os arquivos comprimidos são salvos | string | `Compressed` |
+| Economizar recursos | Comprima uma imagem por vez e limite as verificações simultâneas de arquivos. A qualidade não muda. | booleano | `false` |
 | Comprimir novos arquivos automaticamente | Comprime novas imagens quando são adicionadas | booleano | `false` |
 | Compressão em segundo plano | Comprime em segundo plano durante a inatividade | booleano | `true` |
 | Limite de segundo plano | Número de imagens não comprimidas necessário para iniciar automaticamente | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF e AVIF são ignorados intencionalmente nesta versão p
 1. Os arquivos comprimidos são salvos em `Compressed`, mantendo a estrutura dos caminhos originais.
 2. O cache registra os arquivos processados e seus tamanhos originais para evitar compressões repetidas e calcular corretamente a economia.
 3. “Mover arquivos comprimidos” devolve os arquivos de `Compressed` aos locais originais se o original estiver em uma raiz permitida. Um backup é criado antes.
+
+Antes de iniciar um lote manualmente, confira a economia estimada. Você pode pausar, retomar ou cancelar a fila. Nas configurações, veja por que alguns arquivos foram ignorados no último lote da sessão e quanto espaço foi economizado por pasta e formato.
+
+Antes de mover arquivos manualmente, confira quais serão substituídos e o espaço necessário para o backup. Você pode verificar o histórico sem alterá-lo e comparar um backup com o histórico atual antes de confirmar a restauração.
 
 Arquivos muito pequenos geralmente são ignorados (`<5KB` para PNG e `<10KB` para JPEG).
 
@@ -130,7 +135,10 @@ Recarregue o plugin. Se o erro se repetir, inclua no relatório a versão do Obs
 Em `Compressed` por padrão. Para substituir os originais, use “Mover arquivos comprimidos”.
 
 **Como a economia é calculada?**
-O cálculo é exato quando o cache contém os tamanhos original e final. Para PNG/JPEG não comprimidos, são usadas estimativas conservadoras com proporções limitadas; os tamanhos atuais são lidos do disco quando necessário.
+O plugin compara o tamanho original com o tamanho da imagem comprimida. Se o tamanho original não estiver disponível em um registro antigo, o símbolo `~` indica uma estimativa. Imagens ignoradas ou não processadas não geram economia.
+
+**Como manter as configurações e o histórico ao atualizar?**
+Mantenha `data.json` e `tinyLocal-cache.json` na pasta do plugin. Na atualização manual, substitua apenas `main.js`, `manifest.json` e `styles.css`.
 
 ### Licença
 GPL-3.0-or-later. Licenças e avisos de terceiros: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

@@ -1,7 +1,8 @@
-import { Platform, TFile, TFolder, apiVersion, normalizePath, type App } from "obsidian";
+import { Component, Platform, TFile, TFolder, apiVersion, normalizePath, type App } from "obsidian";
 import type LocalImageCompressPlugin from "../plugin";
 import type { PlatformPorts } from "../platform";
 import {
+  cloneSettings,
   MOBILE_COMPRESSION_MEMORY_BUDGET_MB,
   MOBILE_MAX_IMAGE_PIXELS_MILLIONS,
   MOBILE_MAX_INPUT_SIZE_MB
@@ -10,7 +11,7 @@ import {
   MOBILE_QA_PROGRESS_SCHEMA,
   MOBILE_QA_REPORT_SCHEMA,
   MOBILE_QA_SESSION_PREFIX,
-  cloneSettings,
+  capturePropertyRestorer,
   sanitizeMobileQaMessage,
   type MobileQaCapabilities,
   type MobileQaCheckResult,
@@ -235,7 +236,7 @@ async function runScenarioWithCacheBackupOwnership(
     await recordIsolatedCacheBackups(context, recordedBackupPaths);
   } catch (ownershipError) {
     if (scenarioFailed) {
-      throw new Error(`Scenario failed: ${String(scenarioError)}; cache-backup ownership failed: ${String(ownershipError)}`);
+      throw new Error(`Scenario failed: ${String(scenarioError)}; cache-backup ownership failed: ${String(ownershipError)}`, { cause: ownershipError });
     }
     throw ownershipError;
   }
@@ -320,7 +321,7 @@ export function getMobileQaMoveBackupProofPaths(
   };
 }
 
-function scenarioDefinitions(): MobileQaScenario[] {
+export function scenarioDefinitions(): MobileQaScenario[] {
   return [
     {
       id: "M01",
@@ -355,7 +356,9 @@ function scenarioDefinitions(): MobileQaScenario[] {
         assert(plugin.compressor.maxInputBytes === MOBILE_MAX_INPUT_SIZE_MB * 1024 * 1024, "Mobile input byte limit is incorrect");
         assert(plugin.compressor.maxImagePixels === MOBILE_MAX_IMAGE_PIXELS_MILLIONS * 1_000_000, "Mobile pixel limit is incorrect");
         assert(plugin.compressor.memoryBudgetBytes === MOBILE_COMPRESSION_MEMORY_BUDGET_MB * 1024 * 1024, "Mobile memory budget is incorrect");
-        plugin.compressor.checkBinaries();
+        await plugin.compressor.ensureWasmReady();
+        const binaries = plugin.compressor.checkBinaries();
+        assert(binaries.pngquant && binaries.mozjpeg, "Mobile codecs are not ready after initialization");
         return {
           workers: plugin.compressor.activeWorkerCount,
           maxInputMb: MOBILE_MAX_INPUT_SIZE_MB,
@@ -444,6 +447,9 @@ function scenarioDefinitions(): MobileQaScenario[] {
         await plugin.cache.compactCache();
         assert(await plugin.cache.flushPendingCacheSave(), "Compacted isolated cache did not flush");
         const cacheSha256 = await plugin.getPlatformPorts().hash.fileSha256Hex(plugin.cache.cacheFile);
+        const diagnostics = await plugin.cache.inspectHistory();
+        assert(diagnostics?.readable && diagnostics.total === plugin.cache.getCacheStats().total, "Isolated cache diagnostics lost records");
+        assert(await plugin.getPlatformPorts().hash.fileSha256Hex(plugin.cache.cacheFile) === cacheSha256, "History diagnostics changed the isolated cache");
         const backupsBefore = new Set(await plugin.cache.getAvailableBackups());
         await plugin.cache.createBackup();
         const backups = await plugin.cache.getAvailableBackups();
@@ -455,7 +461,11 @@ function scenarioDefinitions(): MobileQaScenario[] {
         }
         assert(await plugin.cache.clearCache(), "Isolated cache could not be cleared");
         assert(plugin.cache.getCacheStats().total === 0, "Isolated cache was not cleared in memory");
-        assert(await plugin.cache.restoreFromBackup(createdBackups[0] || null), "Isolated cache backup could not be restored");
+        const name = createdBackups[0];
+        assert(name, "Missing backup selection");
+        const preview = await plugin.cache.previewRestore(name);
+        assert(preview.currentEntries === 0 && preview.backupEntries === diagnostics.total, "Restore comparison was inconsistent");
+        assert(await plugin.cache.restoreFromBackup(name, preview), "Isolated cache backup could not be restored");
         assert(plugin.cache.getCacheStats().total > 0, "Restored isolated cache is empty");
         return {
           availableBackupCount: backups.length,
@@ -476,22 +486,33 @@ function scenarioDefinitions(): MobileQaScenario[] {
         const noteText = `![[${noteImage.path}]]\n`;
         const note = await context.app.vault.create(notePath, noteText);
         await context.recordOwnedFile(note.path, context.ports.hash.sha256Hex(noteText));
-        const previousFile = context.app.workspace.getActiveFile();
-        const leaf = context.app.workspace.getLeaf(false);
+        const batch = context.plugin.batchCompressionService;
+        const restoreReview = capturePropertyRestorer(batch, "confirmBatch");
+        batch.confirmBatch = async (plan) => {
+          assertOwnedPath(context.sessionRoot, plan.outputFolder);
+          for (const source of plan.files.values()) assertOwnedPath(context.sessionRoot, source.path);
+          return plan.files.size > 0;
+        };
         try {
-          await leaf.openFile(note);
-          await wait(context.plugin.getActiveWindow(), 300);
-          await context.plugin.compressImagesInNote();
-        } finally {
-          if (previousFile) {
-            await leaf.openFile(previousFile);
-          } else {
-            leaf.detach();
+          const previousFile = context.app.workspace.getActiveFile();
+          const leaf = context.app.workspace.getLeaf(false);
+          try {
+            await leaf.openFile(note);
+            await wait(context.plugin.getActiveWindow(), 300);
+            await context.plugin.compressImagesInNote();
+          } finally {
+            if (previousFile) {
+              await leaf.openFile(previousFile);
+            } else {
+              leaf.detach();
+            }
           }
+          await context.plugin.compressImagesInFolderPath(context.ports.fs.dirnamePath(folderImage.path), true);
+          await context.plugin.rebuildImageIndex("mobile-qa-all-images");
+          await context.plugin.compressAllImages();
+        } finally {
+          restoreReview();
         }
-        await context.plugin.compressImagesInFolderPath(context.ports.fs.dirnamePath(folderImage.path), true);
-        await context.plugin.rebuildImageIndex("mobile-qa-all-images");
-        await context.plugin.compressAllImages();
         for (const file of [noteImage, folderImage, allImage]) {
           const output = context.plugin.compressor.getOutputPath(file.path, context.plugin.settings.outputFolder);
           assertOwnedPath(context.sessionRoot, output);
@@ -502,7 +523,27 @@ function scenarioDefinitions(): MobileQaScenario[] {
           assert(typeof outputSha256 === "string", "Workflow output has no exact committed cache proof");
           await context.recordOwnedFile(output, outputSha256);
         }
-        return { activeNote: true, folder: true, allImages: true };
+        assert(await context.plugin.cache.isFileAlreadyProcessed(noteImage), "Queue probe needs a cached QA file");
+        for (const cancel of [false, true]) {
+          let paused = true;
+          const controller = new AbortController();
+          const result = await batch.runCompressionBatch([noteImage], {
+            signal: controller.signal,
+            pause: {
+              isPaused: () => paused,
+              waitForResume: async () => {
+                paused = false;
+                if (cancel) controller.abort();
+              }
+            }
+          });
+          assert(!paused && result.cancelled === cancel && result.compressed === 0, "Manual queue did not respect pause controls");
+          if (!cancel) {
+            const entry = batch.lastReport?.items[0];
+            assert(entry?.[0] === noteImage.path && entry[1] === "already_processed", "Cached file missing from skip report");
+          }
+        }
+        return { activeNote: true, folder: true, allImages: true, queueControls: true };
       }
     },
     {
@@ -547,7 +588,7 @@ function scenarioDefinitions(): MobileQaScenario[] {
         const expectedBackupFiles = new Map<string, string>();
         const captureMoveBackupProofs = async <T>(action: () => Promise<T>): Promise<T> => {
           const moveService = context.plugin.moveService;
-          const originalOwnDescriptor = Object.getOwnPropertyDescriptor(moveService, "createBackupBeforeMove");
+          const restoreBackup = capturePropertyRestorer(moveService, "createBackupBeforeMove");
           const originalCreateBackupBeforeMove = moveService.createBackupBeforeMove.bind(moveService);
           context.plugin.moveService.createBackupBeforeMove = async function(compressedFiles) {
             const result = await originalCreateBackupBeforeMove(compressedFiles);
@@ -574,11 +615,7 @@ function scenarioDefinitions(): MobileQaScenario[] {
           try {
             return await action();
           } finally {
-            if (originalOwnDescriptor) {
-              Object.defineProperty(moveService, "createBackupBeforeMove", originalOwnDescriptor);
-            } else {
-              Reflect.deleteProperty(moveService, "createBackupBeforeMove");
-            }
+            restoreBackup();
           }
         };
         const verifyAndRecordBackupTree = async (backupRoot: string) => {
@@ -615,7 +652,7 @@ function scenarioDefinitions(): MobileQaScenario[] {
           }
         }
         assert(moveProofs.length > 0, "No unambiguous move candidates were available");
-        await captureMoveBackupProofs(async () => await context.plugin.moveService.moveCompressedToFiles());
+        await captureMoveBackupProofs(async () => await context.plugin.moveService.moveCompressedToFiles("automatic"));
         const backupRoot = context.plugin.getBackupStoragePaths().originalFilesBackups;
         assertOwnedPath(context.stateRoot, backupRoot);
         assert(await context.ports.fs.exists(backupRoot), "Move did not create isolated original backups");
@@ -686,6 +723,13 @@ function scenarioDefinitions(): MobileQaScenario[] {
         assert(counts.uncompressedImages === expectedUncompressed, "Image index uncompressed count does not match cache state");
         assert(stats.totalImages === counts.totalImages && stats.uncompressedImages === counts.uncompressedImages, "Stats and index counts disagree");
         assert(stats.savings.totalFiles === counts.totalImages, "Savings total does not match image count");
+        const { folders, formats } = await plugin.savingsCalculator.getSavingsBreakdown();
+        for (const map of [folders, formats]) {
+          for (const field of ["originalSize", "currentSize", "processedFiles", "estimatedFiles", "totalFiles"] as const) {
+            const grouped = [...map.values()].reduce((sum, group) => sum + group[field], 0);
+            assert(grouped === stats.savings[field], `Grouped savings differ from the dashboard for ${field}`);
+          }
+        }
         assert(stats.cacheStats.total >= counts.totalImages - counts.uncompressedImages, "Cache contains fewer entries than processed images");
         assert(stats.compressedFilesCount === await plugin.moveService.getCompressedFilesCount(), "Movable output count is inconsistent");
         return { counts, cacheEntries: stats.cacheStats.total, movable: stats.compressedFilesCount };
@@ -698,8 +742,10 @@ function scenarioDefinitions(): MobileQaScenario[] {
         const document = plugin.getActiveDocument();
         const ownerWindow = document.defaultView;
         assert(ownerWindow, "Active mobile document has no owning window");
+        const isMenuElement = (element: Element | null | undefined): element is HTMLElement =>
+          element instanceof ownerWindow.HTMLElement && element.ownerDocument === document;
         const ribbonCandidate = document.querySelector(".side-dock-ribbon-action.tiny-local-status-trigger");
-        assert(ribbonCandidate?.instanceOf(ownerWindow.HTMLElement), "Mobile ribbon trigger is missing from the active document");
+        assert(isMenuElement(ribbonCandidate), "Mobile ribbon trigger is missing from the active document");
         assert(ribbonCandidate.isConnected && (ribbonCandidate.getAttribute("aria-label") || "").trim() !== "", "Mobile ribbon registration is not accessible");
         const triggerRect = ribbonCandidate.getBoundingClientRect();
         const triggerVisible = triggerRect.width > 0 || triggerRect.height > 0;
@@ -717,10 +763,8 @@ function scenarioDefinitions(): MobileQaScenario[] {
                 width: 44
               })
             } as unknown as EventTarget;
-        const hadOwnCompressInNote = Object.prototype.hasOwnProperty.call(plugin, "compressImagesInNote");
-        const hadOwnCompressAll = Object.prototype.hasOwnProperty.call(plugin, "compressAllImages");
-        const originalCompressInNote = plugin["compressImagesInNote"];
-        const originalCompressAll = plugin["compressAllImages"];
+        const restoreNote = capturePropertyRestorer(plugin, "compressImagesInNote");
+        const restoreAll = capturePropertyRestorer(plugin, "compressAllImages");
         let noteActions = 0;
         let allActions = 0;
         plugin.compressImagesInNote = async () => { noteActions++; };
@@ -729,14 +773,14 @@ function scenarioDefinitions(): MobileQaScenario[] {
           await plugin.statusBarController.showMenu({ target: menuTarget, returnFocusTo: ribbonCandidate });
           await wait(plugin.getActiveWindow(), 100);
           const menu = document.querySelector(".tiny-local-status-menu");
-          assert(menu?.instanceOf(ownerWindow.HTMLElement), "Mobile status menu did not open");
+          assert(isMenuElement(menu), "Mobile status menu did not open");
           assert(menu.getAttribute("role") === "menu" && (menu.getAttribute("aria-label") || "").trim() !== "", "Mobile status menu accessibility metadata is missing");
           const items = Array.from(menu.querySelectorAll(".tiny-local-status-menu-item"));
           assert(items.length >= 2, "Mobile status menu is missing primary actions");
           let minimumTouchHeight = Number.POSITIVE_INFINITY;
           let minimumTouchWidth = Number.POSITIVE_INFINITY;
           for (const item of items) {
-            assert(item.instanceOf(ownerWindow.HTMLElement), "Mobile status menu item has an invalid owner");
+            assert(isMenuElement(item), "Mobile status menu item has an invalid owner");
             assert(item.getAttribute("role") === "menuitem" && (item.textContent || "").trim() !== "", "Mobile menu action lacks accessible text or role");
             const itemRect = item.getBoundingClientRect();
             minimumTouchHeight = Math.min(minimumTouchHeight, itemRect.height);
@@ -749,22 +793,14 @@ function scenarioDefinitions(): MobileQaScenario[] {
           await plugin.statusBarController.showMenu({ target: menuTarget, returnFocusTo: ribbonCandidate });
           await wait(plugin.getActiveWindow(), 100);
           const reopenedItems = Array.from(document.querySelectorAll(".tiny-local-status-menu-item"));
-          assert(reopenedItems[1]?.instanceOf(ownerWindow.HTMLElement), "Mobile ribbon all-images action is missing");
+          assert(isMenuElement(reopenedItems[1]), "Mobile ribbon all-images action is missing");
           reopenedItems[1].click();
           await wait(plugin.getActiveWindow(), 50);
           assert(allActions === 1, "Mobile ribbon all-images action did not dispatch exactly once");
           return { actionCount: items.length, minimumTouchHeight, minimumTouchWidth, dispatchedActions: 2, triggerVisible };
         } finally {
-          if (hadOwnCompressInNote) {
-            plugin.compressImagesInNote = originalCompressInNote;
-          } else {
-            Reflect.deleteProperty(plugin, "compressImagesInNote");
-          }
-          if (hadOwnCompressAll) {
-            plugin.compressAllImages = originalCompressAll;
-          } else {
-            Reflect.deleteProperty(plugin, "compressAllImages");
-          }
+          restoreNote();
+          restoreAll();
           plugin.statusBarController.closeMenu();
         }
       }
@@ -1158,17 +1194,11 @@ export class MobileQaRunner {
     };
     const onError = (event: ErrorEvent) => record("uncaught-error", event.error || event.message);
     const onUnhandledRejection = (event: PromiseRejectionEvent) => record("unhandled-rejection", event.reason);
-    ownerWindow.addEventListener("error", onError);
-    ownerWindow.addEventListener("unhandledrejection", onUnhandledRejection);
-    let stopped = false;
-    return () => {
-      if (stopped) {
-        return;
-      }
-      stopped = true;
-      ownerWindow.removeEventListener("error", onError);
-      ownerWindow.removeEventListener("unhandledrejection", onUnhandledRejection);
-    };
+    const listeners = new Component();
+    listeners.load();
+    listeners.registerDomEvent(ownerWindow, "error", onError);
+    listeners.registerDomEvent(ownerWindow, "unhandledrejection", onUnhandledRejection);
+    return () => listeners.unload();
   }
 
   private async executeScenarios(prepared: PreparedMobileQaSession, suiteDeadline: number, declaredSkipCount: number): Promise<ScenarioExecution> {

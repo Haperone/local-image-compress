@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF i AVIF są celowo pomijane w tej wersji, ponieważ wty
 | Jakość JPEG | Jakość kompresji JPEG | 1-95 | `85` |
 | Dozwolone katalogi główne | Ścieżki względne, w których można kompresować. Puste = cały magazyn | lista ciągów | puste |
 | Folder wyjściowy | Folder zapisu skompresowanych plików | ciąg | `Compressed` |
+| Oszczędzaj zasoby | Kompresuj po jednym obrazie i ogranicz równoczesne sprawdzanie plików. Jakość pozostaje bez zmian. | wartość logiczna | `false` |
 | Automatycznie kompresuj nowe pliki | Kompresuj nowe obrazy po dodaniu | wartość logiczna | `false` |
 | Kompresja w tle | Kompresuj w tle podczas bezczynności | wartość logiczna | `true` |
 | Próg kompresji w tle | Liczba nieskompresowanych obrazów wymagana do automatycznego startu | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF i AVIF są celowo pomijane w tej wersji, ponieważ wty
 1. Skompresowane pliki są zapisywane w `Compressed` z zachowaniem pierwotnej struktury ścieżek.
 2. Pamięć podręczna zapisuje przetworzone pliki i ich pierwotne rozmiary, aby zapobiec ponownej kompresji i poprawnie obliczać oszczędność.
 3. „Przenieś skompresowane pliki” przenosi pliki z `Compressed` do pierwotnych lokalizacji, jeśli oryginał znajduje się w dozwolonym katalogu. Wcześniej tworzona jest kopia.
+
+Przed ręcznym uruchomieniem serii sprawdź szacowaną oszczędność miejsca. Możesz wstrzymać, wznowić lub anulować kolejkę. W ustawieniach znajdziesz powody pominięcia plików w ostatniej serii tej sesji oraz oszczędności według folderu i formatu.
+
+Przed ręcznym przeniesieniem sprawdź, które pliki zostaną zastąpione i ile miejsca zajmie kopia zapasowa. Możesz sprawdzić historię bez wprowadzania zmian i porównać kopię z bieżącą historią przed potwierdzeniem przywrócenia.
 
 Bardzo małe pliki są zwykle pomijane (`<5KB` dla PNG i `<10KB` dla JPEG).
 
@@ -130,7 +135,10 @@ Przeładuj wtyczkę. Jeśli błąd się powtórzy, dołącz do zgłoszenia wersj
 Domyślnie w `Compressed`. Aby zastąpić oryginały, użyj „Przenieś skompresowane pliki”.
 
 **Jak obliczana jest oszczędność?**
-Wynik jest dokładny, gdy pamięć zawiera rozmiar oryginalny i wynikowy. Dla nieskompresowanych PNG/JPEG używane są ostrożne szacunki z ograniczonymi współczynnikami; bieżące rozmiary są w razie potrzeby odczytywane z dysku.
+Wtyczka porównuje rozmiar oryginału z rozmiarem po kompresji. Jeśli w starszym wpisie brakuje rozmiaru oryginału, znak `~` oznacza wartość szacunkową. Pominięte i nieprzetworzone obrazy nie zwiększają oszczędności.
+
+**Jak zachować ustawienia i historię podczas aktualizacji?**
+Pozostaw `data.json` i `tinyLocal-cache.json` w folderze wtyczki. Przy ręcznej aktualizacji zastąp tylko pliki `main.js`, `manifest.json` i `styles.css`.
 
 ### Licencja
 GPL-3.0-or-later. Licencje i informacje stron trzecich: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

@@ -2,6 +2,7 @@
 
 const assert = require("assert");
 const fs = require("fs");
+const { createTestDirectory, removeTestDirectory } = require("./test-directory");
 const os = require("os");
 const path = require("path");
 
@@ -43,7 +44,7 @@ function createSurface(state) {
 }
 
 async function main() {
-  const recoveryRoot = fs.mkdtempSync(path.join(os.tmpdir(), "local-image-compress-runtime-qa-settings-"));
+  const recoveryRoot = createTestDirectory(path.join(os.tmpdir(), "local-image-compress-runtime-qa-settings-"));
   try {
     const dataJsonPath = path.join(recoveryRoot, "data.json");
     const preQaSettingsBackupPath = path.join(recoveryRoot, "pre-qa-data-backup.json");
@@ -91,7 +92,7 @@ async function main() {
     assert.deepEqual(JSON.parse(fs.readFileSync(dataJsonPath, "utf8")), cleanSettings, "wrapper did not restore settings after a simulated crash");
     assert.equal(reloads, 1, "wrapper did not reload the plugin after restoring crashed QA settings");
   } finally {
-    fs.rmSync(recoveryRoot, { recursive: true, force: true });
+    removeTestDirectory(recoveryRoot);
   }
 
   const states = [

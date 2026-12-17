@@ -148,12 +148,11 @@ export class NewFileQueue {
     }
     this.newFileBatchDrainInProgress = true;
     this.newFileBatchDrainRescheduleRequested = false;
-    let files: obsidian.TFile[] = [];
     let inFlightPaths: string[] = [];
     try {
       const paths = Array.from(this.newFileCompressionPending);
       this.newFileCompressionPending.clear();
-      files = paths
+      const files = paths
         .map((filePath) => getVaultFileByPath(this.plugin.app.vault, filePath))
         .filter((freshFile): freshFile is obsidian.TFile =>
           freshFile !== null &&

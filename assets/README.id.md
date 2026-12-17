@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF, dan AVIF sengaja dilewati dalam rilis ini karena plug
 | Kualitas JPEG | Kualitas kompresi JPEG | 1-95 | `85` |
 | Akar yang diizinkan | Jalur relatif tempat kompresi diizinkan. Kosong = seluruh vault | daftar string | kosong |
 | Folder keluaran | Folder tempat file terkompresi disimpan | string | `Compressed` |
+| Hemat sumber daya | Kompres satu gambar dalam satu waktu dan batasi pemeriksaan berkas secara paralel. Kualitas tetap sama. | boolean | `false` |
 | Kompres otomatis file baru | Kompres gambar baru saat ditambahkan | boolean | `false` |
 | Kompresi latar belakang | Kompres di latar belakang saat tidak aktif | boolean | `true` |
 | Ambang latar belakang | Jumlah gambar belum terkompresi untuk memulai kompresi latar belakang otomatis | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF, dan AVIF sengaja dilewati dalam rilis ini karena plug
 1. File terkompresi disimpan dalam folder `Compressed` sambil mempertahankan struktur jalur asli.
 2. Cache mencatat file yang diproses dan ukuran aslinya untuk mencegah kompresi berulang dan menghitung penghematan dengan benar.
 3. “Pindahkan file terkompresi” mengembalikan file dari `Compressed` ke lokasi asal jika file asli berada dalam akar yang diizinkan. Cadangan dibuat sebelumnya.
+
+Sebelum memulai kompresi massal secara manual, lihat perkiraan penghematan ruang. Anda dapat menjeda, melanjutkan, atau membatalkan antrean. Pengaturan menampilkan alasan berkas dilewati pada proses terakhir dalam sesi ini dan penghematan per folder dan format.
+
+Sebelum memindahkan berkas secara manual, periksa berkas yang akan diganti dan ruang yang dibutuhkan untuk cadangan. Anda dapat memeriksa riwayat tanpa mengubahnya dan membandingkan cadangan dengan riwayat saat ini sebelum mengonfirmasi pemulihan.
 
 File yang sangat kecil biasanya dilewati (`<5KB` untuk PNG dan `<10KB` untuk JPEG).
 
@@ -130,7 +135,10 @@ Muat ulang plugin. Jika galat berulang, sertakan versi Obsidian, platform, dan g
 Secara bawaan di `Compressed`. Untuk mengganti file asli, gunakan “Pindahkan file terkompresi”.
 
 **Bagaimana penghematan dihitung?**
-Perhitungan tepat jika cache memiliki ukuran asli dan keluaran. Untuk PNG/JPEG yang belum dikompres, plugin memakai perkiraan konservatif dengan rasio terbatas; ukuran file terkompresi saat ini dibaca dari disk bila perlu.
+Plugin membandingkan ukuran asli dengan ukuran gambar setelah dikompresi. Jika catatan lama tidak memuat ukuran asli, tanda `~` menunjukkan bahwa hasilnya berupa perkiraan. Gambar yang dilewati atau belum diproses tidak menambah penghematan.
+
+**Bagaimana cara mempertahankan pengaturan dan riwayat saat memperbarui plugin?**
+Biarkan `data.json` dan `tinyLocal-cache.json` di folder plugin. Saat memperbarui secara manual, ganti hanya `main.js`, `manifest.json`, dan `styles.css`.
 
 ### Lisensi
 GPL-3.0-or-later. Lisensi dan pemberitahuan pihak ketiga: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

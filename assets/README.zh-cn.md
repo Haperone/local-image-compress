@@ -53,6 +53,7 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 | JPEG 质量 | JPEG 压缩质量 | 1-95 | `85` |
 | 允许的根目录 | 允许压缩的相对路径。留空 = 整个仓库 | 字符串列表 | 留空 |
 | 输出文件夹 | 保存压缩文件的文件夹 | 字符串 | `Compressed` |
+| 节省资源 | 逐张压缩图片，并限制并行检查的文件数。图片质量保持不变。 | 布尔值 | `false` |
 | 自动压缩新文件 | 添加新图片时压缩 | 布尔值 | `false` |
 | 后台压缩 | 空闲时在后台压缩 | 布尔值 | `true` |
 | 后台压缩阈值 | 自动启动所需的未压缩图片数量 | 10-1000 | `50` |
@@ -67,6 +68,10 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 1. 压缩文件保存在 `Compressed` 中，并保留原始路径结构。
 2. 缓存记录已处理文件及原始大小，以避免重复压缩并准确计算节省量。
 3. 如果原文件位于允许的根目录中，“移动压缩文件”会将文件从 `Compressed` 移回原位置。移动前会创建备份。
+
+手动开始批量压缩前，可以查看预计节省的空间。你可以暂停、继续或取消队列。设置中会显示本次会话最后一批文件被跳过的原因，以及各文件夹和格式节省的空间。
+
+手动移动前，请检查将被替换的文件和备份所需的空间。你可以在不修改历史记录的情况下检查记录，并在确认恢复前比较备份与当前历史记录。
 
 通常会跳过很小的文件（PNG `<5KB`，JPEG `<10KB`）。
 
@@ -130,7 +135,10 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 默认保存在 `Compressed`。若要替换原图，请使用“移动压缩文件”。
 
 **如何计算节省量？**
-缓存包含原始和输出大小时，计算结果准确。对于未压缩的 PNG/JPEG，插件采用有上限比例的保守估算；需要时从磁盘读取当前压缩文件大小。
+插件比较图片压缩前后的大小。如果旧记录中缺少原始大小，估算值会标有 `~`。已跳过和尚未处理的图片不会计入节省的空间。
+
+**更新时如何保留设置和历史记录？**
+请保留插件文件夹中的 `data.json` 和 `tinyLocal-cache.json`。手动更新时，只需替换 `main.js`、`manifest.json` 和 `styles.css`。
 
 ### 许可证
 GPL-3.0-or-later. 第三方许可证与声明：[THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md)。
