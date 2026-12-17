@@ -8,7 +8,7 @@ export class FolderSelectorModal extends obsidian.Modal {
   private readonly folderPaths: string[];
   private resolveSelection: ((value: string | null) => void) | null;
   private settled = false;
-  private listenerCleanups: Array<() => void> = [];
+  private readonly listeners = new obsidian.Component();
   private focusTimer: TimerHandle | null = null;
   private focusTimerWindow: Window | null = null;
   private readonly returnFocusTo: HTMLElement | null;
@@ -75,14 +75,10 @@ export class FolderSelectorModal extends obsidian.Modal {
       }
     };
 
-    okButton.addEventListener("click", onOkClick);
-    cancelButton.addEventListener("click", onCancelClick);
-    contentEl.addEventListener("keydown", onContentKeydown);
-    this.listenerCleanups.push(
-      () => okButton.removeEventListener("click", onOkClick),
-      () => cancelButton.removeEventListener("click", onCancelClick),
-      () => contentEl.removeEventListener("keydown", onContentKeydown)
-    );
+    this.listeners.load();
+    this.listeners.registerDomEvent(okButton, "click", onOkClick);
+    this.listeners.registerDomEvent(cancelButton, "click", onCancelClick);
+    this.listeners.registerDomEvent(contentEl, "keydown", onContentKeydown);
 
     const ownerWindow = contentEl.win || this.plugin.getActiveWindow();
     this.focusTimerWindow = ownerWindow;
@@ -102,10 +98,7 @@ export class FolderSelectorModal extends obsidian.Modal {
       this.focusTimer = null;
       this.focusTimerWindow = null;
     }
-    for (const listenerCleanup of this.listenerCleanups) {
-      listenerCleanup();
-    }
-    this.listenerCleanups = [];
+    this.listeners.unload();
     this.plugin.untrackManagedModal(this);
     this.contentEl.empty();
     this.resolveIfPending(null);

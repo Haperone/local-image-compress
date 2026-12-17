@@ -1,5 +1,10 @@
-import type * as obsidian from "obsidian";
-import { getErrorCode, getVaultFolderPath, isAbsoluteFilesystemPath, isSafeVaultRelativePath, normalizeVaultPath, stripWindowsLongPathPrefix, toVaultRelativePath, vaultBasename } from "../utils";
+import { Platform, type App } from "obsidian";
+import { getErrorCode, getVaultFolderPath, isAbsoluteFilesystemPath, isSafeVaultRelativePath, normalizeVaultPath, stripWindowsLongPathPrefix, toVaultRelativePath } from "../utils";
+import {
+  DESKTOP_REPLACEMENT_JOURNAL_DIR, DESKTOP_REPLACEMENT_JOURNAL_PATTERN, DESKTOP_CLEANUP_JOURNAL_PATTERN,
+  DESKTOP_ID_PATTERN, DesktopJournals, type DesktopCleanupJournal, type DesktopReplacementJournal
+} from "./desktop-journals";
+import { DesktopReplacements } from "./desktop-replacements";
 import type { BufferedOperationToken, FsDirEntry, FsLease, FsLeasePort, FsLstat, FsPort, FsRestoreProbe, FsStat, FsSyncPort, HandleIdentity, HashPort, MoveFileToUniqueSiblingOptions, PlatformPorts, RemoveFileIfUnchangedResult, ReplaceFileOptions, RuntimePort } from "./ports";
 
 type VaultBasePathAdapter = {
@@ -51,49 +56,13 @@ type ElectronModule = {
   };
 };
 type NodeFileHandle = Awaited<ReturnType<NodeFsModule["promises"]["open"]>>;
-type NodeStats = import("fs").Stats;
+type NodeStats = import("fs").BigIntStats;
 
-const DESKTOP_REPLACEMENT_JOURNAL_DIR = ".local-image-compress/recovery";
-const DESKTOP_REPLACEMENT_JOURNAL_PATTERN = /^desktop-replacement-journal-v1-[a-f0-9]{32}-[a-f0-9]{32}\.json$/i;
-const DESKTOP_CLEANUP_JOURNAL_PATTERN = /^desktop-cleanup-journal-v1-[a-f0-9]{32}-[a-f0-9]{32}\.json$/i;
 const DESKTOP_DEVICE_OWNER_STORAGE_KEY = "local-image-compress:desktop-device-owner-v1";
-const DESKTOP_ID_PATTERN = /^[a-f0-9]{32}$/i;
 const DESKTOP_REPLACEMENT_QUEUE_SYMBOL = Symbol.for("local-image-compress.desktop-replacement-queue");
 const DESKTOP_CACHE_LEASE_RECLAIM_QUEUES_SYMBOL = Symbol.for("local-image-compress.desktop-cache-lease-reclaim-queues");
 const DESKTOP_CACHE_LEASE_ACTIVE_RECLAIMS_SYMBOL = Symbol.for("local-image-compress.desktop-cache-lease-active-reclaims");
 const DESKTOP_CACHE_LEASE_ID_PATTERN = /^[a-f0-9]{32}$/i;
-
-type DesktopReplacementPhase = "prepared" | "detached" | "installed";
-
-type DesktopReplacementJournal = {
-  version: 1;
-  ownerId: string;
-  transactionId: string;
-  stagedPath: string;
-  targetPath: string;
-  rollbackPath: string | null;
-  stagedSha256: string;
-  expectedTargetSha256: string | null;
-  rollbackSha256: string | null;
-  phase: DesktopReplacementPhase;
-};
-
-type StoredDesktopReplacementJournal = DesktopReplacementJournal & {
-  checksum: string;
-};
-
-type DesktopCleanupJournal = {
-  version: 1;
-  ownerId: string;
-  transactionId: string;
-  sourcePath: string;
-  quarantinePath: string;
-  expectedSha256: string;
-};
-
-type StoredDesktopCleanupJournal = DesktopCleanupJournal & {
-  checksum: string;
-};
 
 type DesktopReplacementWindow = Window & {
   [DESKTOP_REPLACEMENT_QUEUE_SYMBOL]?: Promise<void>;
@@ -123,29 +92,32 @@ type DesktopReclaimMarkerPayload = {
   createdAt: number;
 };
 
-type DesktopFileIdentity = {
-  dev: number;
-  ino: number;
-};
+// NTFS file IDs can exceed Number.MAX_SAFE_INTEGER. Keep all comparisons exact.
+type DesktopFileIdentity = Pick<HandleIdentity, "dev" | "ino">;
 
 let nodeFsModule: NodeFsModule | null = null;
 let nodePathModule: NodePathModule | null = null;
 let nodeCryptoModule: NodeCryptoModule | null = null;
 let electronModule: ElectronModule | null = null;
+const DESKTOP_ONLY = "Native modules require the Obsidian desktop app";
 
 function nodeFs(): NodeFsModule {
+  if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
   return (nodeFsModule ??= require("fs") as NodeFsModule);
 }
 
 function nodePath(): NodePathModule {
+  if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
   return (nodePathModule ??= require("path") as NodePathModule);
 }
 
 function nodeCrypto(): NodeCryptoModule {
+  if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
   return (nodeCryptoModule ??= require("crypto") as NodeCryptoModule);
 }
 
 function electronShell(): ElectronModule["shell"] {
+  if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
   return (electronModule ??= require("electron") as ElectronModule).shell;
 }
 
@@ -258,45 +230,42 @@ class DesktopHashPort implements HashPort {
   }
 }
 
-class DesktopFsLeasePort implements FsLeasePort {
-  private readonly syncPort: DesktopFsSyncLeasePort;
-
+// Async writes and the shutdown path must recognize exactly the same owner records.
+abstract class DesktopLeaseRecords {
   constructor(
-    private readonly resolvePath: (filePath: string) => string,
-    private readonly deviceOwnerId: string | null
-  ) {
-    this.syncPort = new DesktopFsSyncLeasePort(resolvePath, deviceOwnerId);
-  }
+    protected readonly resolvePath: (filePath: string) => string,
+    protected readonly deviceOwnerId: string | null
+  ) {}
 
-  private getOwnerPath(lockPath: string, leaseId: string): string {
+  protected getOwnerPath(lockPath: string, leaseId: string): string {
     return `${lockPath}.owner-${leaseId}`;
   }
 
-  private getScopedLockPath(lockPath: string): string {
+  protected getScopedLockPath(lockPath: string): string {
     return `${lockPath}.device-${this.deviceOwnerId || "unavailable"}`;
   }
 
-  private getReclaimMarkerPath(lockPath: string): string {
+  protected getReclaimMarkerPath(lockPath: string): string {
     return `${lockPath}.reclaiming`;
   }
 
-  private getReclaimMarkerOwnerPath(lockPath: string, markerId: string): string {
+  protected getReclaimMarkerOwnerPath(lockPath: string, markerId: string): string {
     return `${this.getReclaimMarkerPath(lockPath)}.owner-${markerId}`;
   }
 
-  private getReclaimRecoveryPath(lockPath: string): string {
+  protected getReclaimRecoveryPath(lockPath: string): string {
     return `${this.getReclaimMarkerPath(lockPath)}.recovery`;
   }
 
-  private getHeartbeatPath(ownerPath: string): string {
+  protected getHeartbeatPath(ownerPath: string): string {
     return `${ownerPath}.heartbeat`;
   }
 
-  private getReleasedPath(ownerPath: string): string {
+  protected getReleasedPath(ownerPath: string): string {
     return `${ownerPath}.released`;
   }
 
-  private getPayload(lockPath: string, ownerId: string, leaseId: string): DesktopCacheLeasePayload {
+  protected getPayload(lockPath: string, ownerId: string, leaseId: string): DesktopCacheLeasePayload {
     return {
       version: 1,
       deviceOwnerId: this.deviceOwnerId || "",
@@ -308,7 +277,7 @@ class DesktopFsLeasePort implements FsLeasePort {
     };
   }
 
-  private parsePayload(rawData: string, lockPath: string): DesktopCacheLeasePayload | null {
+  protected parsePayload(rawData: string, lockPath: string): DesktopCacheLeasePayload | null {
     try {
       const value: unknown = JSON.parse(rawData);
       if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -338,7 +307,7 @@ class DesktopFsLeasePort implements FsLeasePort {
     }
   }
 
-  private parseReclaimMarkerPayload(rawData: string, lockPath: string): DesktopReclaimMarkerPayload | null {
+  protected parseReclaimMarkerPayload(rawData: string, lockPath: string): DesktopReclaimMarkerPayload | null {
     try {
       const value: unknown = JSON.parse(rawData);
       if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -366,26 +335,11 @@ class DesktopFsLeasePort implements FsLeasePort {
     }
   }
 
-  private identitiesMatch(left: DesktopFileIdentity | null, right: DesktopFileIdentity | null): boolean {
+  protected identitiesMatch(left: DesktopFileIdentity | null, right: DesktopFileIdentity | null): boolean {
     return !!left && !!right && left.dev === right.dev && left.ino === right.ino;
   }
 
-  private async getIdentity(filePath: string): Promise<DesktopFileIdentity | null> {
-    try {
-      const stat = await nodeFs().promises.lstat(this.resolvePath(filePath));
-      if (!stat.isFile() || stat.isSymbolicLink()) {
-        return null;
-      }
-      return { dev: stat.dev, ino: stat.ino };
-    } catch (error) {
-      if (getErrorCode(error) === "ENOENT") {
-        return null;
-      }
-      throw error;
-    }
-  }
-
-  private isProcessProvablyDead(pid: number): boolean {
+  protected isProcessProvablyDead(pid: number): boolean {
     if (pid === process.pid) {
       // The same PID can own a lease in another live Obsidian window. A stale
       // same-process owner is therefore unverifiable and must fail closed.
@@ -396,6 +350,30 @@ class DesktopFsLeasePort implements FsLeasePort {
       return false;
     } catch (error) {
       return getErrorCode(error) === "ESRCH";
+    }
+  }
+}
+
+class DesktopFsLeasePort extends DesktopLeaseRecords implements FsLeasePort {
+  private readonly syncPort: DesktopFsSyncLeasePort;
+
+  constructor(resolvePath: (filePath: string) => string, deviceOwnerId: string | null) {
+    super(resolvePath, deviceOwnerId);
+    this.syncPort = new DesktopFsSyncLeasePort(resolvePath, deviceOwnerId);
+  }
+
+  private async getIdentity(filePath: string): Promise<DesktopFileIdentity | null> {
+    try {
+      const stat = await nodeFs().promises.lstat(this.resolvePath(filePath), { bigint: true });
+      if (!stat.isFile() || stat.isSymbolicLink()) {
+        return null;
+      }
+      return { dev: stat.dev, ino: stat.ino };
+    } catch (error) {
+      if (getErrorCode(error) === "ENOENT") {
+        return null;
+      }
+      throw error;
     }
   }
 
@@ -822,7 +800,34 @@ class DesktopFsPort implements FsPort {
   readonly lease: FsLeasePort;
   readonly processTextAtomically = null;
   private readonly deviceOwnerId = getOrCreateDesktopDeviceOwnerId();
-  private readonly inFlightReplacementRevisions = new Map<string, Array<string | null>>();
+  private readonly journals = new DesktopJournals({
+    resolve: (name) => this.resolve(nodePath().join(DESKTOP_REPLACEMENT_JOURNAL_DIR, name)),
+    dirname: (value) => nodePath().dirname(value),
+    basename: (value) => nodePath().basename(value),
+    sha256: (value) => nodeCrypto().createHash("sha256").update(value).digest("hex")
+  });
+  private readonly replacements = new DesktopReplacements({
+    deviceOwnerId: this.deviceOwnerId,
+    resolve: path => this.resolve(path),
+    toJournalRelativePath: path => this.toJournalRelativePath(path),
+    nextId: () => nodeCrypto().randomBytes(16).toString("hex"),
+    rollbackPath: (target, transactionId) =>
+      nodePath().join(nodePath().dirname(target), `.${nodePath().basename(target)}.tinylocal-rollback-${Date.now()}-${transactionId}.tmp`),
+    lstat: path => nodeFs().promises.lstat(path),
+    lstatIfPresent: path => this.lstatIfPresent(path),
+    hash: streamHashSha256,
+    getFileSha256IfPresent: path => this.getFileSha256IfPresent(path),
+    recoverInterruptedCleanupUnlocked: () => this.recoverInterruptedCleanupUnlocked(),
+    listJournalPaths: () => this.listReplacementJournalPaths(),
+    journalPath: journal => this.journals.getReplacementJournalPath(journal),
+    readJournal: async path => this.journals.parseReplacementJournal(await nodeFs().promises.readFile(path, "utf8"), path),
+    writeReplacementJournal: (path, journal) => this.writeReplacementJournal(path, journal),
+    removeReplacementJournal: path => this.removeReplacementJournal(path),
+    detach: (target, rollback) => nodeFs().promises.rename(target, rollback),
+    publish: (staged, target, options) => this.publishReplacement(staged, target, options),
+    restoreRollbackNoClobber: (rollback, target, hash) => this.restoreRollbackNoClobber(rollback, target, hash),
+    discardVerified: (path, hash) => this.removeOwnedCleanupRevision(path, hash, true)
+  });
 
   // The base path is read lazily so adapter re-pointing (tests, vault moves)
   // keeps resolving against the current vault base, matching historical
@@ -886,6 +891,23 @@ class DesktopFsPort implements FsPort {
     return this.resolve(filePath);
   }
 
+  async availableBytes(directory: string): Promise<number | null> {
+    const statfs = nodeFs().promises.statfs;
+    if (typeof statfs !== "function") return null;
+    let folder = normalizeVaultPath(directory);
+    while (true) {
+      const resolved = this.resolve(folder);
+      try {
+        const { bsize, bavail } = await statfs(resolved, { bigint: true });
+        if (bsize <= 0 || bavail < 0) return null;
+        return Math.min(Number.MAX_SAFE_INTEGER, Number(bavail * bsize));
+      } catch (error) {
+        if (!folder || getErrorCode(error) !== "ENOENT") return null;
+        folder = this.dirnamePath(folder);
+      }
+    }
+  }
+
   async exists(filePath: string): Promise<boolean> {
     const resolvedPath = this.resolve(filePath);
     try {
@@ -898,7 +920,7 @@ class DesktopFsPort implements FsPort {
   }
 
   getInFlightReplacementRevisions(targetPath: string): Array<string | null> {
-    return [...(this.inFlightReplacementRevisions.get(this.resolve(targetPath)) || [])];
+    return this.replacements.inFlight(this.resolve(targetPath));
   }
 
   async mkdir(dirPath: string): Promise<void> {
@@ -967,7 +989,7 @@ class DesktopFsPort implements FsPort {
         return quarantinePath;
       } catch (error) {
         try {
-          await fs.promises.rmdir(quarantineDir);
+          await this.removeEmptyNativeDirectory(quarantineDir);
         } catch (cleanupError) {
           console.warn("[Local Image Compress] Empty migration quarantine cleanup failed:", cleanupError);
         }
@@ -985,133 +1007,22 @@ class DesktopFsPort implements FsPort {
       await fs.promises.rename(staged, target);
       return { leftoverRollbackPath: null };
     }
-    return await runInDesktopReplacementQueue(async () => {
-      if (!this.deviceOwnerId) {
-        throw new Error("Device-local recovery identity is unavailable; refusing desktop replacement.");
-      }
-      await this.recoverInterruptedCleanupUnlocked();
-      const unresolvedTargets = await this.recoverInterruptedReplacementUnlocked();
-      if (unresolvedTargets.has(target)) {
-        throw new Error(`Unresolved local replacement recovery blocks target: ${target}`);
-      }
-      const stagedStat = await fs.promises.lstat(staged);
-      if (!stagedStat.isFile() || stagedStat.isSymbolicLink()) {
-        throw new Error(`Replacement source must be a regular file: ${staged}`);
-      }
-      const stagedHash = await streamHashSha256(staged);
-      if (options.expectedStagedSha256 && stagedHash !== options.expectedStagedSha256) {
-        throw new Error(`Replacement source changed before install: ${staged}`);
-      }
-      const targetStat = await this.lstatIfPresent(target);
-      if (targetStat && (!targetStat.isFile() || targetStat.isSymbolicLink())) {
-        throw new Error(`Replacement target must be a regular file: ${target}`);
-      }
-      if (targetStat && options.expectedTargetMissing === true) {
-        throw new Error(`Expected replacement target to remain missing: ${target}`);
-      }
-      if (!targetStat && options.expectedTargetSha256 && options.allowMissingTarget !== true) {
-        throw new Error(`Expected replacement target is missing: ${target}`);
-      }
-      const observedTargetHash = targetStat ? await streamHashSha256(target) : null;
-      if (options.expectedTargetSha256 && observedTargetHash !== options.expectedTargetSha256) {
-        throw new Error(`Replacement target changed before transaction start: ${target}`);
-      }
-      const transactionId = nodeCrypto().randomBytes(16).toString("hex");
-      const rollbackPath = targetStat
-        ? nodePath().join(nodePath().dirname(target), `.${nodePath().basename(target)}.tinylocal-rollback-${Date.now()}-${transactionId}.tmp`)
-        : null;
-      const journal: DesktopReplacementJournal = {
-        version: 1,
-        ownerId: this.deviceOwnerId,
-        transactionId,
-        stagedPath: this.toJournalRelativePath(staged),
-        targetPath: this.toJournalRelativePath(target),
-        rollbackPath: rollbackPath ? this.toJournalRelativePath(rollbackPath) : null,
-        stagedSha256: stagedHash,
-        expectedTargetSha256: observedTargetHash,
-        rollbackSha256: null,
-        phase: "prepared"
-      };
-      const journalPath = this.getReplacementJournalPath(journal);
-      await this.writeReplacementJournal(journalPath, journal);
-      const trackedRevisions = options.canCommit ? [observedTargetHash, stagedHash] : null;
-      if (trackedRevisions) {
-        this.inFlightReplacementRevisions.set(target, trackedRevisions);
-      }
-      try {
-        if (options.canCommit && !options.canCommit()) {
-          throw new Error(`Replacement commit was cancelled before install: ${target}`);
-        }
-        if (rollbackPath) {
-          await fs.promises.rename(target, rollbackPath);
-          const rollbackHash = await streamHashSha256(rollbackPath);
-          journal.rollbackSha256 = rollbackHash;
-          journal.phase = "detached";
-          await this.writeReplacementJournal(journalPath, journal);
-          if (rollbackHash !== observedTargetHash) {
-            if (await this.restoreRollbackNoClobber(rollbackPath, target, rollbackHash)) {
-              await this.removeReplacementJournal(journalPath);
-            }
-            throw new Error(`Replacement target changed before capture: ${target}`);
-          }
-        } else {
-          journal.phase = "detached";
-          await this.writeReplacementJournal(journalPath, journal);
-        }
-        if (options.canCommit && !options.canCommit()) {
-          throw new Error(`Replacement commit was cancelled before publication: ${target}`);
-        }
-        // A hard link is the native no-clobber publication primitive here:
-        // target appears atomically with the exact staged inode or EEXIST wins.
-        await fs.promises.link(staged, target);
-        if (await streamHashSha256(target) !== stagedHash) {
-          throw new Error(`Replacement target changed during install: ${target}`);
-        }
-        const retainedStagedPath = await this.removeOwnedCleanupRevision(staged, stagedHash, true);
-        if (retainedStagedPath) {
-          console.warn("[Local Image Compress] Installed replacement retained its detached staged revision:", retainedStagedPath);
-        }
-        journal.phase = "installed";
-        await this.writeReplacementJournal(journalPath, journal);
-        let leftoverRollbackPath: string | null = null;
-        if (rollbackPath && journal.rollbackSha256) {
-          const retainedRollbackPath = await this.removeOwnedCleanupRevision(rollbackPath, journal.rollbackSha256, true);
-          if (retainedRollbackPath) {
-            leftoverRollbackPath = this.toJournalRelativePath(retainedRollbackPath);
-            console.warn("[Local Image Compress] Installed replacement retained its detached rollback safety copy:", retainedRollbackPath);
-          }
-        }
-        await this.removeReplacementJournal(journalPath);
-        return { leftoverRollbackPath };
-      } catch (error) {
-        const unresolvedTarget = await this.recoverReplacementJournal(journalPath, true).catch((recoveryError: unknown) => {
-          console.error("[Local Image Compress] Desktop replacement recovery failed:", journalPath, recoveryError);
-          return target;
-        });
-        const targetHash = await this.getFileSha256IfPresent(target);
-        if (targetHash === stagedHash) {
-          const rollbackExists = rollbackPath && await this.lstatIfPresent(rollbackPath);
-          return {
-            leftoverRollbackPath: rollbackPath && rollbackExists
-              ? this.toJournalRelativePath(rollbackPath)
-              : null
-          };
-        }
-        if (unresolvedTarget) {
-          throw new Error(`Desktop replacement conflict retained for recovery at ${journalPath}. ${String(error)}`);
-        }
-        throw error;
-      } finally {
-        if (trackedRevisions && this.inFlightReplacementRevisions.get(target) === trackedRevisions) {
-          this.inFlightReplacementRevisions.delete(target);
-        }
-      }
-    });
+    return await runInDesktopReplacementQueue(async () => await this.replacements.replace(staged, target, options));
+  }
+
+  private async publishReplacement(staged: string, target: string, options: ReplaceFileOptions) {
+    const fs = nodeFs();
+    if (options.canCommit && !options.canCommit()) {
+      throw new Error(`Replacement commit was cancelled before publication: ${target}`);
+    }
+    // A hard link is the native no-clobber publication primitive here:
+    // target appears atomically with the exact staged inode or EEXIST wins.
+    await fs.promises.link(staged, target);
   }
 
   private async lstatIfPresent(filePath: string) {
     try {
-      return await nodeFs().promises.lstat(filePath);
+      return await nodeFs().promises.lstat(filePath, { bigint: true });
     } catch (error) {
       if (getErrorCode(error) === "ENOENT") {
         return null;
@@ -1150,127 +1061,32 @@ class DesktopFsPort implements FsPort {
     return relativePath;
   }
 
-  private getReplacementJournalPath(journal: DesktopReplacementJournal): string {
-    return this.resolve(nodePath().join(
-      DESKTOP_REPLACEMENT_JOURNAL_DIR,
-      `desktop-replacement-journal-v1-${journal.ownerId}-${journal.transactionId}.json`
-    ));
-  }
-
-  private serializeReplacementJournal(journal: DesktopReplacementJournal): string {
-    const payload: DesktopReplacementJournal = {
-      version: 1,
-      ownerId: journal.ownerId,
-      transactionId: journal.transactionId,
-      stagedPath: journal.stagedPath,
-      targetPath: journal.targetPath,
-      rollbackPath: journal.rollbackPath,
-      stagedSha256: journal.stagedSha256,
-      expectedTargetSha256: journal.expectedTargetSha256,
-      rollbackSha256: journal.rollbackSha256,
-      phase: journal.phase
-    };
-    const stored: StoredDesktopReplacementJournal = {
-      ...payload,
-      checksum: nodeCrypto().createHash("sha256").update(JSON.stringify(payload)).digest("hex")
-    };
-    return JSON.stringify(stored);
-  }
-
-  private parseReplacementJournal(rawJournal: string, journalPath: string): DesktopReplacementJournal {
-    const parsed: unknown = JSON.parse(rawJournal);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`Invalid desktop replacement journal: ${journalPath}`);
-    }
-    const record = parsed as Record<string, unknown>;
-    const version = record["version"];
-    const ownerId = record["ownerId"];
-    const transactionId = record["transactionId"];
-    const stagedPath = record["stagedPath"];
-    const targetPath = record["targetPath"];
-    const rollbackValue = record["rollbackPath"];
-    const stagedSha256 = record["stagedSha256"];
-    const expectedTargetSha256 = record["expectedTargetSha256"];
-    const rollbackSha256 = record["rollbackSha256"];
-    const phase = record["phase"];
-    const checksum = record["checksum"];
-    const payload = {
-      version,
-      ownerId,
-      transactionId,
-      stagedPath,
-      targetPath,
-      rollbackPath: rollbackValue,
-      stagedSha256,
-      expectedTargetSha256,
-      rollbackSha256,
-      phase
-    };
-    const isHashOrNull = (value: unknown): value is string | null => value === null
-      || (typeof value === "string" && /^[a-f0-9]{64}$/i.test(value));
-    const isSafeCanonicalPath = (value: unknown): value is string => typeof value === "string"
-      && value.length > 0
-      && value === normalizeVaultPath(value)
-      && isSafeVaultRelativePath(value);
-    const expectedChecksum = nodeCrypto().createHash("sha256").update(JSON.stringify(payload)).digest("hex");
-    if (version !== 1 || typeof checksum !== "string" || checksum.toLowerCase() !== expectedChecksum
-      || typeof ownerId !== "string" || !DESKTOP_ID_PATTERN.test(ownerId)
-      || typeof transactionId !== "string" || !DESKTOP_ID_PATTERN.test(transactionId)
-      || typeof stagedSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(stagedSha256)
-      || !isHashOrNull(expectedTargetSha256) || !isHashOrNull(rollbackSha256)
-      || !isSafeCanonicalPath(stagedPath) || !isSafeCanonicalPath(targetPath)
-      || (phase !== "prepared" && phase !== "detached" && phase !== "installed")) {
-      throw new Error(`Invalid desktop replacement journal: ${journalPath}`);
-    }
-    const targetDir = nodePath().dirname(targetPath);
-    const targetName = vaultBasename(targetPath).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    const stagedPattern = new RegExp(`^\\.?${targetName}\\.tinylocal-(?:recovery-)?\\d+-[a-f0-9]{16,32}\\.tmp$`, "i");
-    if (nodePath().dirname(stagedPath) !== targetDir || !stagedPattern.test(vaultBasename(stagedPath))) {
-      throw new Error(`Invalid desktop replacement staged path; journal retained: ${journalPath}`);
-    }
-    let rollbackPath: string | null = null;
-    if (rollbackValue !== null) {
-      if (!isSafeCanonicalPath(rollbackValue)) {
-        throw new Error(`Invalid desktop replacement rollback path; journal retained: ${journalPath}`);
-      }
-      const rollbackPattern = new RegExp(`^\\.${targetName}\\.tinylocal-rollback-\\d+-[a-f0-9]{32}\\.tmp$`, "i");
-      if (nodePath().dirname(rollbackValue) !== targetDir || !rollbackPattern.test(vaultBasename(rollbackValue))) {
-        throw new Error(`Invalid desktop replacement rollback path; journal retained: ${journalPath}`);
-      }
-      rollbackPath = rollbackValue;
-    }
-    const journal: DesktopReplacementJournal = {
-      version: 1,
-      ownerId: ownerId.toLowerCase(),
-      transactionId: transactionId.toLowerCase(),
-      stagedPath,
-      targetPath,
-      rollbackPath,
-      stagedSha256: stagedSha256.toLowerCase(),
-      expectedTargetSha256: expectedTargetSha256?.toLowerCase() || null,
-      rollbackSha256: rollbackSha256?.toLowerCase() || null,
-      phase
-    };
-    if (this.getReplacementJournalPath(journal) !== journalPath) {
-      throw new Error(`Desktop replacement journal identity does not match its path: ${journalPath}`);
-    }
-    return journal;
-  }
-
   private async writeReplacementJournal(journalPath: string, journal: DesktopReplacementJournal): Promise<void> {
     const fs = nodeFs();
-    const serialized = this.serializeReplacementJournal(journal);
+    const serialized = this.journals.serializeReplacementJournal(journal);
+    // The restart reader must accept the prepared record before we detach a target.
+    if (journal.phase === "prepared") this.journals.parseReplacementJournal(serialized, journalPath);
     await fs.promises.mkdir(nodePath().dirname(journalPath), { recursive: true });
     const existing = await this.lstatIfPresent(journalPath);
+    if (existing && journal.phase === "prepared") {
+      throw new Error(`Desktop replacement journal already exists: ${journalPath}`);
+    }
     if (!existing) {
       const created = await this.writeExclusiveNative(journalPath, serialized);
       if (!created) {
         throw new Error(`Desktop replacement journal already exists: ${journalPath}`);
       }
       await this.fsyncBestEffortNative(journalPath);
+      if (journal.phase === "prepared") {
+        const written = await this.lstatIfPresent(journalPath);
+        if (!written?.isFile() || written.isSymbolicLink() || written.size > serialized.length * 4
+          || await fs.promises.readFile(journalPath, "utf8") !== serialized) {
+          throw new Error(`Desktop replacement journal readback failed: ${journalPath}`);
+        }
+      }
       return;
     }
-    const previous = this.parseReplacementJournal(await fs.promises.readFile(journalPath, "utf8"), journalPath);
+    const previous = this.journals.parseReplacementJournal(await fs.promises.readFile(journalPath, "utf8"), journalPath);
     if (previous.ownerId !== journal.ownerId || previous.transactionId !== journal.transactionId
       || (previous.phase === "installed" && journal.phase !== "installed")) {
       throw new Error(`Refusing to overwrite unrelated desktop replacement journal: ${journalPath}`);
@@ -1296,7 +1112,7 @@ class DesktopFsPort implements FsPort {
   private async removeReplacementJournal(journalPath: string): Promise<void> {
     try {
       const rawJournal = await nodeFs().promises.readFile(journalPath, "utf8");
-      const journal = this.parseReplacementJournal(rawJournal, journalPath);
+      const journal = this.journals.parseReplacementJournal(rawJournal, journalPath);
       if (!this.deviceOwnerId || journal.ownerId !== this.deviceOwnerId) {
         return;
       }
@@ -1330,143 +1146,20 @@ class DesktopFsPort implements FsPort {
     return true;
   }
 
-  private async recoverInterruptedReplacementUnlocked(): Promise<Set<string>> {
-    const unresolvedTargets = new Set<string>();
+  private async listReplacementJournalPaths(): Promise<string[]> {
     const journalDirectory = this.resolve(DESKTOP_REPLACEMENT_JOURNAL_DIR);
     const directoryStat = await this.lstatIfPresent(journalDirectory);
     if (!directoryStat) {
-      return unresolvedTargets;
+      return [];
     }
     if (!directoryStat.isDirectory() || directoryStat.isSymbolicLink()) {
       console.error("[Local Image Compress] Desktop replacement recovery directory is unsafe:", journalDirectory);
-      return unresolvedTargets;
+      return [];
     }
     const journalNames = (await nodeFs().promises.readdir(journalDirectory))
       .filter((name) => DESKTOP_REPLACEMENT_JOURNAL_PATTERN.test(name))
       .sort();
-    for (const journalName of journalNames) {
-      const journalPath = nodePath().join(journalDirectory, journalName);
-      try {
-        const unresolvedTarget = await this.recoverReplacementJournal(journalPath);
-        if (unresolvedTarget) {
-          unresolvedTargets.add(unresolvedTarget);
-        }
-      } catch (error) {
-        console.error("[Local Image Compress] Desktop replacement journal retained after isolated recovery failure:", journalPath, error);
-      }
-    }
-    return unresolvedTargets;
-  }
-
-  private async recoverReplacementJournal(journalPath: string, preserveStaged = false): Promise<string | null> {
-    const journalStat = await this.lstatIfPresent(journalPath);
-    if (!journalStat) {
-      return null;
-    }
-    if (!journalStat.isFile() || journalStat.isSymbolicLink()) {
-      return null;
-    }
-    const journal = this.parseReplacementJournal(await nodeFs().promises.readFile(journalPath, "utf8"), journalPath);
-    if (!this.deviceOwnerId || journal.ownerId !== this.deviceOwnerId) {
-      return null;
-    }
-    const stagedPath = this.resolve(journal.stagedPath);
-    const targetPath = this.resolve(journal.targetPath);
-    const rollbackPath = journal.rollbackPath ? this.resolve(journal.rollbackPath) : null;
-    const stagedHash = await this.getFileSha256IfPresent(stagedPath);
-    const targetHash = await this.getFileSha256IfPresent(targetPath);
-    const rollbackHash = rollbackPath ? await this.getFileSha256IfPresent(rollbackPath) : null;
-    if (targetHash === journal.stagedSha256) {
-      if (!preserveStaged && stagedHash === journal.stagedSha256) {
-        const retainedStagedPath = await this.removeOwnedCleanupRevision(stagedPath, stagedHash, true);
-        if (retainedStagedPath) {
-          console.warn("[Local Image Compress] Recovered desktop replacement retained its staged safety copy:", retainedStagedPath);
-        }
-      }
-      if (rollbackPath && journal.rollbackSha256 !== null && rollbackHash === journal.rollbackSha256) {
-        console.warn("[Local Image Compress] Recovered desktop replacement kept its exact rollback safety copy:", rollbackPath);
-      }
-      await this.removeReplacementJournal(journalPath);
-      return null;
-    }
-    if (targetHash === null && rollbackPath && rollbackHash !== null
-      && journal.expectedTargetSha256 !== null && rollbackHash === journal.expectedTargetSha256) {
-      if (await this.restoreRollbackNoClobber(rollbackPath, targetPath, rollbackHash)) {
-        if (!preserveStaged && stagedHash === journal.stagedSha256) {
-          const retainedStagedPath = await this.removeOwnedCleanupRevision(stagedPath, stagedHash, true);
-          if (retainedStagedPath) {
-            console.warn("[Local Image Compress] Desktop replacement recovery retained its staged safety copy:", retainedStagedPath);
-          }
-        }
-        console.warn("[Local Image Compress] Desktop replacement recovery restored target and kept the exact rollback safety copy:", rollbackPath);
-        await this.removeReplacementJournal(journalPath);
-        return null;
-      }
-    }
-    if ((stagedHash !== null && stagedHash !== journal.stagedSha256)
-      || (journal.rollbackSha256 !== null && rollbackHash !== null && rollbackHash !== journal.rollbackSha256)) {
-      return targetPath;
-    }
-    const hasExactRollbackSafetyCopy = targetHash !== null
-      && targetHash !== journal.stagedSha256
-      && rollbackPath !== null
-      && journal.rollbackSha256 !== null
-      && rollbackHash === journal.rollbackSha256;
-    const hasConcurrentCreateWinner = journal.expectedTargetSha256 === null
-      && rollbackPath === null
-      && journal.rollbackSha256 === null
-      && targetHash !== null
-      && targetHash !== journal.stagedSha256;
-    if (hasExactRollbackSafetyCopy || hasConcurrentCreateWinner) {
-      console.warn(
-        "[Local Image Compress] Retired stale desktop replacement journal and kept its terminal safety evidence:",
-        rollbackPath || targetPath
-      );
-      try {
-        await this.removeReplacementJournal(journalPath);
-      } catch (error) {
-        if (await this.lstatIfPresent(journalPath)) {
-          throw error;
-        }
-        console.warn("[Local Image Compress] Stale desktop replacement journal was retained outside the active recovery namespace:", error);
-      }
-      return null;
-    }
-    if (journal.expectedTargetSha256 === null) {
-      if (targetHash === null && rollbackHash === null && stagedHash === journal.stagedSha256) {
-        if (!preserveStaged) {
-          if (await this.removeOwnedCleanupRevision(stagedPath, stagedHash, true)) {
-            return targetPath;
-          }
-        }
-        await this.removeReplacementJournal(journalPath);
-        return null;
-      }
-      return targetPath;
-    }
-    if (targetHash === journal.expectedTargetSha256 && rollbackHash === null) {
-      if (!preserveStaged && stagedHash === journal.stagedSha256) {
-        if (await this.removeOwnedCleanupRevision(stagedPath, stagedHash, true)) {
-          return targetPath;
-        }
-      }
-      await this.removeReplacementJournal(journalPath);
-      return null;
-    }
-    if (targetHash === null && rollbackPath && rollbackHash !== null
-      && journal.rollbackSha256 !== null && rollbackHash === journal.rollbackSha256) {
-      if (await this.restoreRollbackNoClobber(rollbackPath, targetPath, rollbackHash)) {
-        if (!preserveStaged && stagedHash === journal.stagedSha256) {
-          if (await this.removeOwnedCleanupRevision(stagedPath, stagedHash, true)) {
-            return targetPath;
-          }
-        }
-        console.warn("[Local Image Compress] Desktop replacement recovery restored target and kept the exact rollback safety copy:", rollbackPath);
-        await this.removeReplacementJournal(journalPath);
-        return null;
-      }
-    }
-    return targetPath;
+    return journalNames.map(name => nodePath().join(journalDirectory, name));
   }
 
   async removeFileIfUnchanged(filePath: string, expectedSha256: string, bufferedOperationToken?: BufferedOperationToken): Promise<RemoveFileIfUnchangedResult> {
@@ -1479,10 +1172,10 @@ class DesktopFsPort implements FsPort {
         return { removed: false, retainedConflictPath: null };
       }
       let journalPath: string | null = null;
-      let quarantinePath: string | null = null;
+      let quarantinePath: string;
       try {
         quarantinePath = await this.moveNativeFileToUniqueSibling(sourcePath, async (reservedQuarantinePath) => {
-            const transactionId = this.getQuarantineTransactionId(reservedQuarantinePath);
+            const transactionId = this.journals.getQuarantineTransactionId(reservedQuarantinePath);
             const journal: DesktopCleanupJournal = {
               version: 1,
               ownerId: this.deviceOwnerId || "",
@@ -1491,7 +1184,7 @@ class DesktopFsPort implements FsPort {
               quarantinePath: this.toJournalRelativePath(reservedQuarantinePath),
               expectedSha256: expectedSha256.toLowerCase()
             };
-            journalPath = this.getCleanupJournalPath(journal);
+            journalPath = this.journals.getCleanupJournalPath(journal);
             await this.writeCleanupJournal(journalPath, journal);
         });
       } catch (error) {
@@ -1514,91 +1207,22 @@ class DesktopFsPort implements FsPort {
     });
   }
 
-  private getQuarantineTransactionId(quarantinePath: string): string {
-    const match = /^\.tinylocal-quarantine-\d+-([a-f0-9]{32})\.tmp$/i.exec(nodePath().basename(nodePath().dirname(quarantinePath)));
-    if (!match?.[1]) {
-      throw new Error(`Cleanup quarantine does not expose a transaction identity: ${quarantinePath}`);
-    }
-    return match[1].toLowerCase();
-  }
-
-  private getCleanupJournalPath(journal: DesktopCleanupJournal): string {
-    return this.resolve(nodePath().join(
-      DESKTOP_REPLACEMENT_JOURNAL_DIR,
-      `desktop-cleanup-journal-v1-${journal.ownerId}-${journal.transactionId}.json`
-    ));
-  }
-
-  private serializeCleanupJournal(journal: DesktopCleanupJournal): string {
-    const stored: StoredDesktopCleanupJournal = {
-      ...journal,
-      checksum: nodeCrypto().createHash("sha256").update(JSON.stringify(journal)).digest("hex")
-    };
-    return JSON.stringify(stored);
-  }
-
-  private parseCleanupJournal(rawJournal: string, journalPath: string): DesktopCleanupJournal {
-    const parsed: unknown = JSON.parse(rawJournal);
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      throw new Error(`Invalid desktop cleanup journal: ${journalPath}`);
-    }
-    const record = parsed as Record<string, unknown>;
-    const journal = {
-      version: record["version"],
-      ownerId: record["ownerId"],
-      transactionId: record["transactionId"],
-      sourcePath: record["sourcePath"],
-      quarantinePath: record["quarantinePath"],
-      expectedSha256: record["expectedSha256"]
-    };
-    const checksum = record["checksum"];
-    const expectedChecksum = nodeCrypto().createHash("sha256").update(JSON.stringify(journal)).digest("hex");
-    if (journal.version !== 1 || typeof checksum !== "string" || checksum.toLowerCase() !== expectedChecksum
-      || typeof journal.ownerId !== "string" || !DESKTOP_ID_PATTERN.test(journal.ownerId)
-      || typeof journal.transactionId !== "string" || !DESKTOP_ID_PATTERN.test(journal.transactionId)
-      || typeof journal.expectedSha256 !== "string" || !/^[a-f0-9]{64}$/i.test(journal.expectedSha256)
-      || typeof journal.sourcePath !== "string" || journal.sourcePath !== normalizeVaultPath(journal.sourcePath) || !isSafeVaultRelativePath(journal.sourcePath)
-      || typeof journal.quarantinePath !== "string" || journal.quarantinePath !== normalizeVaultPath(journal.quarantinePath) || !isSafeVaultRelativePath(journal.quarantinePath)) {
-      throw new Error(`Invalid desktop cleanup journal: ${journalPath}`);
-    }
-    const quarantineDirectory = nodePath().dirname(journal.quarantinePath);
-    const quarantineParent = normalizeVaultPath(nodePath().dirname(quarantineDirectory));
-    const sourceParent = normalizeVaultPath(nodePath().dirname(journal.sourcePath));
-    if (quarantineParent !== sourceParent
-      || vaultBasename(journal.quarantinePath) !== vaultBasename(journal.sourcePath)
-      || this.getQuarantineTransactionId(journal.quarantinePath) !== journal.transactionId.toLowerCase()) {
-      throw new Error(`Desktop cleanup journal does not own its quarantine: ${journalPath}`);
-    }
-    const normalized: DesktopCleanupJournal = {
-      version: 1,
-      ownerId: journal.ownerId.toLowerCase(),
-      transactionId: journal.transactionId.toLowerCase(),
-      sourcePath: journal.sourcePath,
-      quarantinePath: journal.quarantinePath,
-      expectedSha256: journal.expectedSha256.toLowerCase()
-    };
-    if (this.getCleanupJournalPath(normalized) !== journalPath) {
-      throw new Error(`Desktop cleanup journal identity does not match its path: ${journalPath}`);
-    }
-    return normalized;
-  }
-
   private async writeCleanupJournal(journalPath: string, journal: DesktopCleanupJournal): Promise<void> {
     if (!this.deviceOwnerId || journal.ownerId !== this.deviceOwnerId) {
       throw new Error("Device-local recovery identity is unavailable; refusing cleanup.");
     }
     await nodeFs().promises.mkdir(nodePath().dirname(journalPath), { recursive: true });
-    if (!await this.writeExclusiveNative(journalPath, this.serializeCleanupJournal(journal))) {
+    if (!await this.writeExclusiveNative(journalPath, this.journals.serializeCleanupJournal(journal))) {
       throw new Error(`Desktop cleanup journal already exists: ${journalPath}`);
     }
     await this.fsyncBestEffortNative(journalPath);
-    this.parseCleanupJournal(await nodeFs().promises.readFile(journalPath, "utf8"), journalPath);
+    this.journals.parseCleanupJournal(await nodeFs().promises.readFile(journalPath, "utf8"), journalPath);
   }
 
   private async removeCleanupJournal(journalPath: string): Promise<void> {
     try {
       const rawJournal = await nodeFs().promises.readFile(journalPath, "utf8");
-      const journal = this.parseCleanupJournal(rawJournal, journalPath);
+      const journal = this.journals.parseCleanupJournal(rawJournal, journalPath);
       if (this.deviceOwnerId && journal.ownerId === this.deviceOwnerId) {
         const expectedHash = nodeCrypto().createHash("sha256").update(rawJournal).digest("hex");
         const retainedPath = await this.removeOwnedCleanupRevision(journalPath, expectedHash, true);
@@ -1615,7 +1239,7 @@ class DesktopFsPort implements FsPort {
 
   private async cleanupQuarantineDirectory(quarantinePath: string): Promise<void> {
     try {
-      await nodeFs().promises.rmdir(nodePath().dirname(quarantinePath));
+      await this.removeEmptyNativeDirectory(nodePath().dirname(quarantinePath));
     } catch (error) {
       if (getErrorCode(error) !== "ENOENT" && getErrorCode(error) !== "ENOTEMPTY") {
         console.warn("[Local Image Compress] Empty cleanup quarantine removal failed:", error);
@@ -1650,7 +1274,7 @@ class DesktopFsPort implements FsPort {
     if (!journalStat || !journalStat.isFile() || journalStat.isSymbolicLink()) {
       return null;
     }
-    const journal = this.parseCleanupJournal(await nodeFs().promises.readFile(journalPath, "utf8"), journalPath);
+    const journal = this.journals.parseCleanupJournal(await nodeFs().promises.readFile(journalPath, "utf8"), journalPath);
     if (!this.deviceOwnerId || journal.ownerId !== this.deviceOwnerId) {
       return null;
     }
@@ -1766,12 +1390,43 @@ class DesktopFsPort implements FsPort {
     await nodeFs().promises.unlink(this.resolve(filePath));
   }
 
+  private async removeEmptyNativeDirectory(directory: string): Promise<void> {
+    const fs = nodeFs().promises;
+    const original = await fs.lstat(directory, { bigint: true });
+    if (!original.isDirectory() || original.isSymbolicLink()) {
+      throw new Error("Cannot remove an unverified directory");
+    }
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await fs.rmdir(directory);
+        return;
+      } catch (error) {
+        // Windows sometimes reports ENOTEMPTY just after the last file moved to trash.
+        // Never repeat the traversal or remove a replacement by name.
+        if (getErrorCode(error) !== "ENOTEMPTY" || attempt >= 2) {
+          throw error;
+        }
+        // Give delayed Windows handles a chance to close. The UI window may
+        // already be gone during cleanup, so use the desktop runtime timer.
+        if (!Platform.isDesktopApp) throw error;
+        const { setTimeout: delay } = require("timers/promises") as typeof import("timers/promises");
+        await delay(attempt === 0 ? 25 : 75);
+        const current = await this.lstatIfPresent(directory);
+        if (!current?.isDirectory() || current.isSymbolicLink()
+          || !this.fileIdentitiesMatch(original, current) || (await fs.readdir(directory)).length > 0
+          || !this.fileIdentitiesMatch(original, await this.lstatIfPresent(directory))) {
+          throw error;
+        }
+      }
+    }
+  }
+
   async removeDir(dirPath: string, options: { recursive: boolean; force: boolean; maxRetries?: number }): Promise<void> {
     const fs = nodeFs();
     if (!options.recursive) {
       // Non-recursive removal must fail on non-empty directories like rmdir;
       // fs.rm without recursive refuses directories outright.
-      await fs.promises.rmdir(this.resolve(dirPath));
+      await this.removeEmptyNativeDirectory(this.resolve(dirPath));
       return;
     }
     await fs.promises.rm(this.resolve(dirPath), options);
@@ -1857,7 +1512,7 @@ class DesktopFsPort implements FsPort {
   async stat(filePath: string): Promise<FsStat | null> {
     try {
       const stats = await nodeFs().promises.stat(this.resolve(filePath));
-      return { mtimeMs: stats.mtimeMs, size: stats.size, isDirectory: stats.isDirectory() };
+      return { mtimeMs: stats.mtimeMs, ctimeMs: stats.ctimeMs, size: stats.size, isDirectory: stats.isDirectory() };
     } catch (error) {
       if (getErrorCode(error) === "ENOENT") {
         return null;
@@ -1917,7 +1572,7 @@ class DesktopFsPort implements FsPort {
   async recoverInterruptedReplacement(): Promise<void> {
     await runInDesktopReplacementQueue(async () => {
       await this.recoverInterruptedCleanupUnlocked();
-      await this.recoverInterruptedReplacementUnlocked();
+      await this.replacements.recover();
     });
   }
 }
@@ -1926,7 +1581,7 @@ class DesktopFsRestoreProbe implements FsRestoreProbe {
   constructor(private readonly resolvePath: (filePath: string) => string) {}
 
   async lstatIdentity(filePath: string) {
-    const stats = await nodeFs().promises.lstat(this.resolvePath(filePath));
+    const stats = await nodeFs().promises.lstat(this.resolvePath(filePath), { bigint: true });
     return {
       isFile: stats.isFile(),
       isSymbolicLink: stats.isSymbolicLink(),
@@ -1947,13 +1602,14 @@ class DesktopFsRestoreProbe implements FsRestoreProbe {
       afterStat: (identity: HandleIdentity) => Promise<void>;
     }
   ): Promise<void> {
+    if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
     const fs = nodeFs();
     const { pipeline } = require("stream/promises") as typeof import("stream/promises");
     const handle = await fs.promises.open(this.resolvePath(sourcePath), "r");
     let release: (() => Promise<void>) | null = null;
     try {
       release = await hooks.afterOpen();
-      const handleStat = await handle.stat();
+      const handleStat = await handle.stat({ bigint: true });
       await hooks.afterStat({ isFile: handleStat.isFile(), dev: handleStat.dev, ino: handleStat.ino });
       await pipeline(handle.createReadStream({ start: 0 }), fs.createWriteStream(this.resolvePath(targetPath), { flags: "wx" }));
     } finally {
@@ -1975,7 +1631,8 @@ function createDesktopRuntimePort(fsPort: DesktopFsPort): RuntimePort {
   };
 }
 
-export function createDesktopPorts(app: obsidian.App): PlatformPorts {
+export function createDesktopPorts(app: App): PlatformPorts {
+  if (!Platform.isDesktopApp) throw new Error(DESKTOP_ONLY);
   // Adapter is resolved at call time (like the base path) so re-pointed
   // adapters keep working; a missing trashLocal falls back to the OS trash.
   const fsPort = new DesktopFsPort(
@@ -2096,117 +1753,10 @@ class DesktopFsSyncPort implements FsSyncPort {
 // Cache lease synchronous facet. It intentionally lives beside the existing
 // desktop sync port at EOF: callers are limited to unload durability and
 // explicit recovery paths, while normal cache writes use the async facet.
-class DesktopFsSyncLeasePort {
-  constructor(
-    private readonly resolvePath: (filePath: string) => string,
-    private readonly deviceOwnerId: string | null
-  ) {}
-
-  private getOwnerPath(lockPath: string, leaseId: string): string {
-    return `${lockPath}.owner-${leaseId}`;
-  }
-
-  private getScopedLockPath(lockPath: string): string {
-    return `${lockPath}.device-${this.deviceOwnerId || "unavailable"}`;
-  }
-
-  private getReclaimMarkerPath(lockPath: string): string {
-    return `${lockPath}.reclaiming`;
-  }
-
-  private getReclaimMarkerOwnerPath(lockPath: string, markerId: string): string {
-    return `${this.getReclaimMarkerPath(lockPath)}.owner-${markerId}`;
-  }
-
-  private getReclaimRecoveryPath(lockPath: string): string {
-    return `${this.getReclaimMarkerPath(lockPath)}.recovery`;
-  }
-
-  private getHeartbeatPath(ownerPath: string): string {
-    return `${ownerPath}.heartbeat`;
-  }
-
-  private getReleasedPath(ownerPath: string): string {
-    return `${ownerPath}.released`;
-  }
-
-  private getPayload(lockPath: string, ownerId: string, leaseId: string): DesktopCacheLeasePayload {
-    return {
-      version: 1,
-      deviceOwnerId: this.deviceOwnerId || "",
-      ownerId,
-      leaseId,
-      ownerPath: this.getOwnerPath(lockPath, leaseId),
-      pid: process.pid,
-      createdAt: Date.now()
-    };
-  }
-
-  private parsePayload(rawData: string, lockPath: string): DesktopCacheLeasePayload | null {
-    try {
-      const value: unknown = JSON.parse(rawData);
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return null;
-      }
-      const record = value as Record<string, unknown>;
-      const leaseId = typeof record["leaseId"] === "string" ? record["leaseId"] : "";
-      const ownerId = typeof record["ownerId"] === "string" ? record["ownerId"] : "";
-      const deviceOwnerId = typeof record["deviceOwnerId"] === "string" ? record["deviceOwnerId"] : "";
-      const ownerPath = typeof record["ownerPath"] === "string" ? record["ownerPath"] : "";
-      const expectedOwnerPath = this.getOwnerPath(lockPath, leaseId);
-      const pid = Number(record["pid"]);
-      const createdAt = Number(record["createdAt"]);
-      if (record["version"] !== 1
-        || !DESKTOP_CACHE_LEASE_ID_PATTERN.test(leaseId)
-        || !ownerId || ownerId.length > 256
-        || !DESKTOP_ID_PATTERN.test(deviceOwnerId)
-        || nodePath().resolve(this.resolvePath(ownerPath)) !== nodePath().resolve(this.resolvePath(expectedOwnerPath))
-        || !Number.isSafeInteger(pid) || pid <= 0
-        || !Number.isFinite(createdAt) || createdAt <= 0) {
-        return null;
-      }
-      return { version: 1, deviceOwnerId, ownerId, leaseId, ownerPath: expectedOwnerPath, pid, createdAt };
-    } catch (error) {
-      void error;
-      return null;
-    }
-  }
-
-  private parseReclaimMarkerPayload(rawData: string, lockPath: string): DesktopReclaimMarkerPayload | null {
-    try {
-      const value: unknown = JSON.parse(rawData);
-      if (!value || typeof value !== "object" || Array.isArray(value)) {
-        return null;
-      }
-      const record = value as Record<string, unknown>;
-      const markerId = typeof record["markerId"] === "string" ? record["markerId"] : "";
-      const deviceOwnerId = typeof record["deviceOwnerId"] === "string" ? record["deviceOwnerId"] : "";
-      const ownerPath = typeof record["ownerPath"] === "string" ? record["ownerPath"] : "";
-      const expectedOwnerPath = this.getReclaimMarkerOwnerPath(lockPath, markerId);
-      const pid = Number(record["pid"]);
-      const createdAt = Number(record["createdAt"]);
-      if (record["version"] !== 1
-        || !DESKTOP_CACHE_LEASE_ID_PATTERN.test(markerId)
-        || !DESKTOP_ID_PATTERN.test(deviceOwnerId)
-        || nodePath().resolve(this.resolvePath(ownerPath)) !== nodePath().resolve(this.resolvePath(expectedOwnerPath))
-        || !Number.isSafeInteger(pid) || pid <= 0
-        || !Number.isFinite(createdAt) || createdAt <= 0) {
-        return null;
-      }
-      return { version: 1, deviceOwnerId, markerId, ownerPath: expectedOwnerPath, pid, createdAt };
-    } catch (error) {
-      void error;
-      return null;
-    }
-  }
-
-  private identitiesMatch(left: DesktopFileIdentity | null, right: DesktopFileIdentity | null): boolean {
-    return !!left && !!right && left.dev === right.dev && left.ino === right.ino;
-  }
-
+class DesktopFsSyncLeasePort extends DesktopLeaseRecords {
   private getIdentitySync(filePath: string): DesktopFileIdentity | null {
     try {
-      const stat = nodeFs().lstatSync(this.resolvePath(filePath));
+      const stat = nodeFs().lstatSync(this.resolvePath(filePath), { bigint: true });
       if (!stat.isFile() || stat.isSymbolicLink()) {
         return null;
       }
@@ -2438,18 +1988,6 @@ class DesktopFsSyncLeasePort {
       }
     }
     this.removeIfPresentSync(ownerPath);
-  }
-
-  private isProcessProvablyDead(pid: number): boolean {
-    if (pid === process.pid) {
-      return false;
-    }
-    try {
-      process.kill(pid, 0);
-      return false;
-    } catch (error) {
-      return getErrorCode(error) === "ESRCH";
-    }
   }
 
   private restoreMovedObjectSync(quarantinePath: string, lockPath: string): void {

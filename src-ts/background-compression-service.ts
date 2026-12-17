@@ -1,5 +1,4 @@
 import { getLogTag } from "./utils";
-import { ConcurrencyLimiter } from "./concurrency-limiter";
 import type LocalImageCompressPlugin from "./plugin";
 import type { TimerHandle } from "./types";
 import { Component, type TFile } from "obsidian";
@@ -137,12 +136,9 @@ export class BackgroundCompressionService {
       const imageFiles = hasReadyIndex
         ? await this.plugin.getImageFiles()
         : this.plugin.getAllImageFiles();
-      const filteredFiles = imageFiles.filter(
-        (file): file is TFile => this.plugin.isImageFile(file) && this.plugin.isAllowedPath(file.path)
-      );
       const uncompressedFiles = hasReadyIndex
-        ? filteredFiles
-        : await this.filterUnprocessedFiles(filteredFiles);
+        ? imageFiles.filter((file): file is TFile => this.plugin.isImageFile(file) && this.plugin.isAllowedPath(file.path))
+        : await this.plugin.filterUnprocessedImageFiles(imageFiles, BACKGROUND_FILTER_CONCURRENCY);
       if (!this.plugin.settings.autoBackgroundCompression || !this.isUserInactive()) {
         return;
       }
@@ -153,14 +149,6 @@ export class BackgroundCompressionService {
       this.isBackgroundCompressionRunning = false;
       await this.plugin.statusBarController.update();
     }
-  }
-
-  private async filterUnprocessedFiles(files: TFile[]) {
-    const limiter = new ConcurrencyLimiter(BACKGROUND_FILTER_CONCURRENCY);
-    const checkedFiles = await Promise.all(files.map((file) =>
-      limiter.run(async () => !await this.plugin.cache.isFileAlreadyProcessed(file) ? file : null)
-    ));
-    return checkedFiles.filter((file): file is TFile => file !== null);
   }
 
   private getReadyUncompressedCount() {

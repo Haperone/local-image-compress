@@ -91,7 +91,7 @@ export type CompressionResult = CompressionSuccessResult | CompressionFailureRes
 
 export type CompressionValidationResult =
   | { valid: true }
-  | { valid: false; error: string; skipped?: boolean };
+  | { valid: false; reason: "unsupported" | "outside" | "output" | "already_processed" | "too_small" | "changed"; error: string; skipped?: boolean };
 
 export interface CompressionBatchResult {
   compressed: number;

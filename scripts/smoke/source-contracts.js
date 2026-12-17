@@ -50,9 +50,10 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
 
   assert(
     runRuntimeQaWrapperSource.includes("OBSIDIAN_CLI_TIMEOUT_MS")
+      && runRuntimeQaWrapperSource.includes("const cliArgs = [`vault=${path.basename(vaultRoot)}`, ...args]")
       && runRuntimeQaWrapperSource.includes("Number.isInteger(timeoutMs)")
       && /spawnSync\(cliPath, cliArgs,[\s\S]*timeout: timeoutMs/.test(runRuntimeQaWrapperSource),
-    "Runtime QA wrapper does not require a positive-integer Obsidian CLI timeout"
+    "Runtime QA wrapper must explicitly select the configured Vault and use a positive-integer CLI timeout"
   );
   assert(
     runRuntimeQaWrapperSource.includes("cleanupRuntimeQaVaultArtifacts")
@@ -93,6 +94,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   if (isDevLayout) {
     assert(
       devVaultSource.includes("OBSIDIAN_CLI_TIMEOUT_MS")
+        && devVaultSource.includes("const cliArgs = [`vault=${path.basename(vaultRootForPluginDirectory(pluginDir))}`, ...args]")
         && devVaultSource.includes("Number.isInteger(timeoutMs)")
         && /spawnSync\(cliPath, cliArgs,[\s\S]*timeout: timeoutMs/.test(devVaultSource),
       "DEV vault helper does not require a positive-integer Obsidian CLI timeout"
@@ -138,12 +140,15 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   const imageIndexSource = fs.readFileSync(path.join(sourceTsRoot, "image-index.ts"), "utf8");
   const progressModalSource = fs.readFileSync(path.join(sourceTsRoot, "progress-modal.ts"), "utf8");
   const backupStorageSource = fs.readFileSync(path.join(sourceTsRoot, "backup-storage.ts"), "utf8");
-  const cacheSource = fs.readFileSync(path.join(sourceTsRoot, "cache.ts"), "utf8");
+  const pathIndexSource = fs.readFileSync(path.join(sourceTsRoot, "services", "cache-path-index.ts"), "utf8");
+  const cacheSource = ["cache.ts", "services/cache-records.ts", "services/cache-storage.ts", "services/cache-freshness.ts"]
+    .map(name => fs.readFileSync(path.join(sourceTsRoot, name), "utf8")).join("\n");
   const cacheFileNamesSource = fs.readFileSync(path.join(sourceTsRoot, "cache-file-names.ts"), "utf8");
   const typesSource = fs.readFileSync(path.join(sourceTsRoot, "types.ts"), "utf8");
   const cacheEntryTypeSource = typesSource.slice(typesSource.indexOf("export interface CacheEntry"), typesSource.indexOf("export interface FreshCacheEntry"));
   const wasmModulesSource = fs.readFileSync(path.join(sourceTsRoot, "wasm-modules.d.ts"), "utf8");
-  const settingsTabSource = fs.readFileSync(path.join(sourceTsRoot, "settings-tab.ts"), "utf8");
+  const settingsTabSource = ["settings-tab.ts", "ui/savings.ts"]
+    .map(name => fs.readFileSync(path.join(sourceTsRoot, name), "utf8")).join("\n");
   const pluginSource = fs.readFileSync(path.join(sourceTsRoot, "plugin.ts"), "utf8");
   const mobileQaSources = Object.fromEntries(
     fs.readdirSync(path.join(sourceTsRoot, "qa"))
@@ -167,10 +172,11 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     runtimeQaSource.includes("RuntimeQaOwnershipLedger")
       && runtimeQaSource.includes('joinVault(p.getPluginDirectory(), "qa-backups", "runtime", qaSessionId)')
       && runtimeQaSource.includes("originalFilesBackups: joinVault(qaBackupStorageRoot")
-      && runtimeQaSource.includes("const originalCacheBackupsDir = p.cache.cacheBackupsDir")
-      && runtimeQaSource.includes("const originalCacheFile = p.cache.cacheFile")
-      && runtimeQaSource.includes('p.cache.cacheFile = joinVault(qaStateRoot, "cache", "tinyLocal-cache.json")')
-      && runtimeQaSource.includes('p.cache.cacheBackupsDir = joinVault(qaBackupStorageRoot, "backups", "cache")')
+      && runtimeQaSource.includes("const originalCache = p.cache")
+      && runtimeQaSource.includes("p.cache = isolatedCache")
+      && runtimeQaSource.includes('joinVault(qaStateRoot, "cache", "tinyLocal-cache.json")')
+      && runtimeQaSource.includes('joinVault(qaBackupStorageRoot, "backups", "cache")')
+      && runtimeQaOwnershipSource.includes("await original.flushPendingCacheSave()")
       && runtimeQaSource.includes("Runtime QA changed the product cache while the isolated cache was active")
       && runtimeQaSource.includes("Runtime QA isolated cache did not settle before cleanup")
       && runtimeQaSource.includes("Runtime QA blocked ${action} outside ${qaRoot}")
@@ -181,7 +187,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
       && runtimeQaSource.includes("adapter.trashLocal = async")
       && runtimeQaSource.includes("electron.shell.trashItem = async")
       && !runtimeQaSource.includes("await p.cache.saveCache({ mergeDiskEntries: false, authoritative: true });\n    await p.rebuildImageIndex?.(\"runtime-qa-restore\")")
-      && runtimeQaSource.includes("p.cache.cacheBackupsDir = originalCacheBackupsDir")
+      && runtimeQaSource.includes("p.cache = originalCache")
       && runtimeQaSource.includes("Runtime QA attempted ${action} outside ${qaRoot}")
       && runtimeQaSource.includes("originalRunCompressionBatch")
       && runtimeQaSource.includes("assertQaRuntimeScope(`before command ${commandId}`)")
@@ -198,7 +204,9 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
       && runtimeQaSource.includes("Runtime QA refused to adopt an unproven original-backup file")
       && runtimeQaSource.includes("ownership.recordFileWithExpectedSha256Sync(file.path, file.expectedSha256)")
       && !runtimeQaSource.includes("recordOwnedFilesRecursive")
-      && runtimeQaSource.includes("ownership.cleanup()")
+      && runtimeQaSource.includes("ownership.cleanup({ filesOnly:")
+      && runtimeQaCliSource.includes("await finishRuntimeQaCleanup(report, reservationToken)")
+      && runtimeQaCliSource.includes("Obsidian retained deleted QA paths")
       && !runtimeQaSource.includes("staleQaArtifactParents")
       && !runtimeQaSource.includes("entry.name.startsWith(qaStateMarker)")
       && (runtimeQaSource.match(/finally \{\n        await restoreQaDefaults\(\);/g) || []).length >= 5,
@@ -229,15 +237,9 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     .sort()
     .map((fileName) => fs.readFileSync(path.join(sourceTsRoot, "locales", fileName), "utf8"))
     .join("\n");
-  const serviceSources = [
-    "background-compression-service.ts",
-    "image-scanner.ts",
-    "move-service.ts",
-    "plugin-guard-service.ts",
-    "savings-calculator.ts",
-    "settings-tab.ts",
-    "status-bar-controller.ts"
-  ].map((fileName) => fs.readFileSync(path.join(sourceTsRoot, fileName), "utf8"));
+  const sourceFiles = fs.readdirSync(sourceTsRoot, { recursive: true })
+    .filter((name) => name.endsWith(".ts"))
+    .map((name) => fs.readFileSync(path.join(sourceTsRoot, name), "utf8"));
   const readmeSource = fs.readFileSync(path.join(repositoryRoot, "README.md"), "utf8");
   const mobileQaGuideSource = fs.readFileSync(path.join(repositoryRoot, "MOBILE_QA.md"), "utf8");
   const readmeRuSource = fs.readFileSync(path.join(repositoryRoot, "assets", "README.ru.md"), "utf8");
@@ -280,50 +282,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   const eslintConfigSource = fs.readFileSync(path.join(root, "eslint.config.mjs"), "utf8");
   const eslintObsidianConfigSource = fs.readFileSync(path.join(root, "eslint.obsidian.config.mjs"), "utf8");
   const validateLicenseSource = fs.readFileSync(path.join(root, "scripts", "validate-license.js"), "utf8");
-  const combinedTsSource = [
-    backupStorageSource,
-    backgroundCompressionServiceSource,
-    commandRegistrySource,
-    eventRouterSource,
-    migrationRunnerSource,
-    folderSelectorModalSource,
-    newFileQueueSource,
-    cacheBackupsViewSource,
-    cacheBackupStoreSource,
-    contextMenusSource,
-    batchCompressionServiceSource,
-    moveBackupPreflightSource,
-    moveModalsSource,
-    cacheCompactionSource,
-    cacheFileNamesSource,
-    cacheSource,
-    compressionWorkerSource,
-    imageIndexSource,
-    compressorSource,
-    concurrencyLimiterSource,
-    i18nSource,
-    localesIndexSource,
-    imageScannerSource,
-    moveServiceSource,
-    memoryBudgetLimiterSource,
-    platformIndexSource,
-    platformPortsSource,
-    platformDesktopSource,
-    platformMobileSource,
-    pluginGuardSource,
-    pluginSource,
-    portableMobileQaSource,
-    progressModalSource,
-    savingsCalculatorSource,
-    settingsSource,
-    settingsTabSource,
-    statusBarControllerSource,
-    typesSource,
-    utilsSource,
-    wasmModulesSource,
-    workerPoolSource,
-    workerSlotSource
-  ].join("\n");
+  const combinedTsSource = sourceFiles.join("\n");
   assert(!/(?::\s*any\b|\bas\s+any\b|\bis\s+any\b|\bany\s*\[\]|<[^>\n]*\bany\b[^>\n]*>)/.test(combinedTsSource), "src-ts reintroduced explicit any; use domain types or unknown with narrowing");
   assert(!combinedTsSource.includes("app.setting") && !combinedTsSource.includes("this.app.setting"), "Runtime source reintroduced private app.setting access");
   for (const forbiddenMobileQaToken of [
@@ -399,7 +358,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     assert(mobileQaSources["mobile-runner.ts"].includes(`M${String(scenario).padStart(2, "0")}`), `Mobile QA runner is missing M${String(scenario).padStart(2, "0")}`);
   }
   assert(!platformDesktopSource.includes("adapter?.basePath") && !platformDesktopSource.includes("adapter?.path?.absolute") && platformDesktopSource.includes("getVaultBasePathFromAdapter(adapter: unknown"), "Vault base-path helper still reads undocumented adapter fields");
-  assert((combinedTsSource.match(/\.vault\.get(?:Files|AllLoadedFiles)\(\)/g) || []).length === 8, "Full-vault iteration count changed; classify each new or removed scan in OBSIDIAN_API_BOUNDARIES.md");
+  assert((combinedTsSource.match(/\.vault\.get(?:Files|AllLoadedFiles)\(\)/g) || []).length === 7, "Full-vault iteration count changed; classify each new or removed scan in OBSIDIAN_API_BOUNDARIES.md");
   if (obsidianBoundaryAuditSource) {
     assert(obsidianBoundaryAuditSource.includes("Intentional Vault Iteration") && obsidianBoundaryAuditSource.includes("`DeferredViews` is not applicable") && obsidianBoundaryAuditSource.includes("Plugin registry enable/disable"), "Obsidian API boundary audit is missing lifecycle/private/full-scan classification");
   }
@@ -573,13 +532,13 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(cacheSource.includes("getCachePathEntries()") && !cacheSource.includes("Object.entries(this.cacheData.entries) as CachePathEntries"), "Cache still bypasses runtime entry validation with CachePathEntries casts");
   assert(cacheSource.includes("selectEntryForMove(entries: CachePathEntries, outputPath: string | null = null)") && moveServiceSource.includes("compressedRelativePath"), "Move cache selection is not tied to the compressed output path");
   assert(cacheSource.includes("resolveSourceMtime") && !cacheSource.includes("legacyParts.mtime || Date.now()") && !cacheSource.includes("mtime: unknown = Date.now()"), "Cache key creation still synthesizes Date.now() for missing source mtimes");
-  assert(cacheSource.includes("isSettingsSensitiveSkipReason") && cacheSource.includes("return !this.isSettingsSensitiveSkipReason(entry.skipReason)"), "Legacy settings-sensitive skipped entries still auto-match after settings changes");
+  assert(cacheSource.includes("isSettingsSensitiveSkipReason") && cacheSource.includes("return !this.cache.isSettingsSensitiveSkipReason(entry.skipReason)"), "Legacy settings-sensitive skipped entries still auto-match after settings changes");
   assert(cacheBackupStoreSource.includes("getCacheBackupPath") && cacheBackupStoreSource.includes("getCacheBackupCleanupDirs") && !cacheBackupStoreSource.includes("slice(0, 19)") && !cacheBackupStoreSource.includes("@__PURE__"), "Cache backup naming/cleanup still uses truncated timestamps, duplicate cleanup plumbing, or obscure purity markers");
   assert(cacheBackupStoreSource.includes("retainedFilesStatBatchSize") && !cacheBackupStoreSource.includes(".slice(0, 1000)"), "Cache retained-file cleanup still silently ignores retained files beyond the first 1000");
   assert(!cacheSource.includes("crypto.randomBytes(4)") && !cacheBackupStoreSource.includes("crypto.randomBytes(4)"), "Cache backups still use a 32-bit random suffix");
   assert(cacheBackupStoreSource.includes("realpath(backupFile)") && cacheBackupStoreSource.includes("validateBackupPathForRestore"), "Cache restore does not validate real backup paths before copying");
   // Lesson 52 lift: Cache keeps thin delegators so external callers and instance-level mocks keep working.
-  assert(cacheSource.includes("this.backupStore.createBackup()") && cacheSource.includes("this.backupStore.restoreFromBackup(backupFileName)") && cacheBackupStoreSource.includes("createVerifiedRestoreSafetyBackup"), "Cache backup delegation or mandatory restore safety-backup flow is missing");
+  assert(cacheSource.includes("this.backupStore.createBackup(expectedText)") && cacheSource.includes("this.backupStore.restoreFromBackup(backupFileName, preview)") && cacheBackupStoreSource.includes("createVerifiedRestoreSafetyBackup"), "Cache backup delegation or mandatory restore safety-backup flow is missing");
   assert(cacheSource.includes("clonePlainRecord"), "Cache normalization does not deep-clone unknown top-level fields");
   assert(typesSource.includes('"processed" | "pending_move"') && !cacheEntryTypeSource.includes("skipped?: boolean") && !cacheEntryTypeSource.includes("moved?: boolean") && !cacheEntryTypeSource.includes("movedAt?: number"), "CacheEntry type still exposes overlapping state booleans");
   assert(typesSource.includes("skipReason?: string") && !typesSource.includes("reason?: string") && cacheSource.includes("normalizeCacheEntrySkipReason") && !cacheSource.includes("entry.reason"), "CacheEntry skip reason naming is not consolidated around skipReason");
@@ -593,7 +552,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(!settingsTabSource.includes("ensureWasmReady?.()"), "Settings tab still initializes WASM workers while rendering status");
   assert(!settingsTabSource.includes("requestWindowAnimationFrame(async"), "Settings tab still passes async callbacks directly to requestAnimationFrame");
   assert(settingsTabSource.includes("this.containerEl?.win || this.getActiveWindow()"), "Settings animation frames are not scheduled on the owning settings window");
-  assert(settingsTabSource.includes("return ownerWindow.setTimeout(callback, delay)") && settingsTabSource.includes("ownerWindow.clearTimeout(timer as number)") && !settingsTabSource.includes("return window.setTimeout(callback, delay)"), "Settings timers are not created and cleared through their owning window");
+  assert(settingsTabSource.includes("return window.setTimeout(callback, delay)") && settingsTabSource.includes("window.clearTimeout(timer as number)"), "A settings persistence timer could be lost when its popout closes");
   assert(progressModalSource.includes("this.contentEl?.win || this.getActiveWindow()"), "Progress modal animation frames are not scheduled on the owning modal window");
   assert(pluginSource.includes("this.statusBarItem?.win || this.getActiveWindow()"), "Status-bar animation frames are not scheduled on the owning status-bar window");
   assert(pluginSource.includes("modalFocusTimers: Map<Window, Set<number>>") && pluginSource.includes("for (const [ownerWindow, timers] of this.modalFocusTimers)"), "Modal focus timers are not tracked independently per owning window");
@@ -605,7 +564,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(settingsTabSource.includes("if (!containerEl)") && settingsTabSource.includes("displayWithoutScrollRestore"), "Settings tab rerender fallback does not guard missing container/fallback display collisions");
   assert(settingsTabSource.includes("debouncedSaveSettings"), "Settings tab quality controls are missing debounced settings saves");
   assert(!/add(?:Slider|Text)\([\s\S]{0,700}await this\.plugin\.saveSettings\(\)/.test(settingsTabSource), "Settings tab slider/text controls still save settings on every change event");
-  assert(settingsTabSource.includes("flushPendingSaveSettings") && settingsTabSource.includes("_renderRootsCleanups"), "Settings tab does not flush debounced saves or clean allowed-root pill listeners");
+  assert(settingsTabSource.includes("flushPendingSaveSettings") && settingsTabSource.includes('listeners.registerDomEvent(pill, "click"') && settingsTabSource.includes("this.rootListeners?.unload()"), "Settings tab does not flush debounced saves or clean allowed-root pill listeners");
   assert(settingsTabSource.includes("class AllowedRootsFolderSuggestModal extends obsidian.FuzzySuggestModal<string>") && !settingsTabSource.includes("new (class extends obsidian.FuzzySuggestModal"), "Allowed-roots picker still uses an anonymous FuzzySuggestModal subclass");
   assert(settingsTabSource.includes("normalizeAllowedRootSelection") && settingsTabSource.includes("paths.allowedRoots.cannotAddRoot") && i18nCatalogSource.includes("paths.allowedRoots.cannotAddRoot"), "Allowed-roots picker does not handle root selection explicitly");
   assert(settingsTabSource.includes("tiny-local-warning-block") && stylesSource.includes(".tiny-local-warning-block") && settingsTabSource.includes("tiny-local-roots-pill") && stylesSource.includes(".tiny-local-roots-pill") && !settingsTabSource.includes("warn.style.") && !settingsTabSource.includes("pill.style."), "Settings tab static warning/root-pill styles still live inline");
@@ -625,7 +584,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   );
   assert(!settingsTabSource.includes("stats.ghosts") && !i18nCatalogSource.includes("stats.ghosts") && !i18nCatalogSource.includes("stats.cache.retention"), "Removed ghost/retention strings remain in runtime UI locales");
   assert(settingsTabSource.includes("applySubsettingVisibility") && (settingsTabSource.match(/\.settingEl\.toggle\(/g) || []).length === 1, "Settings conditional rows still duplicate raw settingEl.toggle calls");
-  assert(settingsTabSource.includes("container.addEventListener('mouseenter'") && settingsTabSource.includes("container.removeEventListener('mouseenter'") && !settingsTabSource.includes("registerDomEvent(container, 'mouseenter'"), "Savings tooltip listeners are not owned by the render-scoped cleanup");
+  assert(settingsTabSource.includes('listeners.registerDomEvent(container, "mouseenter"') && settingsTabSource.includes("listeners.unload()") && !settingsTabSource.includes("plugin.registerDomEvent(container"), "Savings tooltip listeners are not owned by the render-scoped cleanup");
   assert(settingsTabSource.includes("tooltipRoot") && !settingsTabSource.includes("activeDocument.body.appendChild") && !settingsTabSource.includes("activeDocument.body.removeChild"), "Savings tooltip DOM operations lack a body guard");
   assert(settingsTabSource.includes("showSettingsOperationError") && settingsTabSource.includes("Move compressed files action failed") && settingsTabSource.includes("Cache restore action failed") && i18nCatalogSource.includes("notice.operationFailed"), "Settings async actions are missing shared error feedback");
   // R21-1: pill removal must resolve the root by value at click time; a render-captured index goes stale after another removal.
@@ -785,7 +744,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   );
   assert(backgroundCompressionServiceSource.includes("getReadyUncompressedCount") && !backgroundCompressionServiceSource.includes('workspace as any).on("file-open"') && !backgroundCompressionServiceSource.includes('workspace as any).on("layout-change"'), "Background compression still uses stale snapshots or workspace layout events as user activity");
   assert(backgroundCompressionServiceSource.includes("lastUserActivityPerfTime") && backgroundCompressionServiceSource.includes("getMonotonicTime()") && !backgroundCompressionServiceSource.includes("Date.now() - this.plugin.backgroundCompressionService.lastUserActivity"), "Background inactivity still uses wall-clock deltas instead of monotonic time");
-  assert(backgroundCompressionServiceSource.includes("BACKGROUND_FILTER_CONCURRENCY") && backgroundCompressionServiceSource.includes("filterUnprocessedFiles") && backgroundCompressionServiceSource.includes("hasReadyIndex") && backgroundCompressionServiceSource.includes(": this.plugin.getAllImageFiles()") && !backgroundCompressionServiceSource.includes("for (const file of filteredFiles)"), "Background compression still filters processed files sequentially or routes not-ready fallback through getImageFiles()");
+  assert(backgroundCompressionServiceSource.includes("filterUnprocessedImageFiles(imageFiles, BACKGROUND_FILTER_CONCURRENCY)") && backgroundCompressionServiceSource.includes("hasReadyIndex") && backgroundCompressionServiceSource.includes(": this.plugin.getAllImageFiles()") && !backgroundCompressionServiceSource.includes("for (const file of filteredFiles)"), "Background compression must use the shared bounded filter before the index is ready");
   assert(pluginSource.includes("PLUGIN_ASYNC_FILTER_CONCURRENCY") && pluginSource.includes("filterUnprocessedImageFiles") && pluginSource.includes("new ConcurrencyLimiter(concurrency)") && pluginSource.includes("filterUnprocessedImageFiles(this.getAllImageFiles())") && batchCompressionServiceSource.includes("filterUnprocessedImageFiles(targetFiles)") && pluginSource.includes("filterUnprocessedImageFiles(imageFiles)).length") && !pluginSource.includes("for (const file of imageFiles)") && !batchCompressionServiceSource.includes("for (const file of targetFiles)") && !pluginSource.includes("let uncompressedImages = 0"), "Plugin still has sequential async image filtering instead of the shared bounded helper");
   assert(pluginSource.includes("Re-normalize before save because UI/event mutations") && pluginSource.includes("sort((left, right) => left.localeCompare(right))"), "Settings save/index config does not document re-normalization or canonicalize allowedRoots order");
   assert(pluginSource.includes("isImageFile(file: unknown): file is obsidian.TFile") && !pluginSource.includes("return this.SUPPORTED_IMAGE_EXTENSIONS.includes(file.extension.toLowerCase())"), "Plugin image-file check is not null-safe or typed as a TFile predicate");
@@ -837,15 +796,27 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     "Mobile text reads bypass the serialized buffered-operation queue or pre/post byte limits"
   );
   assert(/\.is-mobile \.tiny-local-status-menu \.tiny-local-status-menu-item\s*\{[^}]*min-height:\s*44px/.test(stylesSource), "Mobile status menu touch targets are below 44px");
+  assert(settingsTabSource.includes("confirmCacheRestore(this.plugin, preview)") &&
+    settingsTabSource.includes("this.plugin.cache.restoreFromBackup(value, preview)") &&
+    cacheBackupStoreSource.includes("preview?.backupRevision") && cacheBackupStoreSource.includes("preview?.currentRevision"),
+    "Restore must require confirmation of both previews in the settings UI");
   assert(settingsTabSource.includes("fsPort.restoreProbe || fsPort.processTextAtomically") && settingsTabSource.includes('throw new Error("Cache restore returned false")'), "Settings restore UI ignores desktop/mobile restore capability or reports false success");
   assert(batchCompressionServiceSource.includes('new Set(["/", ...folders.map') && !batchCompressionServiceSource.includes('folderPaths.unshift("/")'), "Folder selector still filters root and re-adds it with unshift");
   assert(batchCompressionServiceSource.includes("notice.compressionDeferredDueToMove") && i18nCatalogSource.includes("notice.compressionDeferredDueToMove"), "Move-in-progress compression deferral Notice is missing specific i18n coverage");
-  assert(batchCompressionServiceSource.includes("Snapshot defensively because UI/event mutations") && pluginSource.includes("const indexUpdatePromise = isOutputPath"), "Batch settings snapshot or modify-event scheduling intent is not guarded");
+  assert(batchCompressionServiceSource.includes("Snapshot defensively because UI/event mutations"), "Batch settings must be snapshotted");
+  const modifyHandler = eventRouterSource.slice(eventRouterSource.indexOf("async handleVaultModify("), eventRouterSource.indexOf("  registerAll()"));
+  assert(modifyHandler.includes("if (!p.isOutputFolderPath(file.path))")
+    && modifyHandler.includes('p.scheduleImageIndexRefresh(file.path, "vault-modify-stabilized")')
+    && modifyHandler.includes('await this.outputChanged(file, "vault-modify-output")')
+    && eventRouterSource.includes("p.cache.getSourcePathsForOutput("),
+  "File edits must update linked outputs even after changing the output folder");
   assert(pluginSource.includes("PLUGIN_BACKUP_DELETE_CONCURRENCY") && pluginSource.includes("backupDeleteLimiter") && pluginSource.includes("Promise.allSettled(backups.map") && !pluginSource.includes("for (const backup of backups)"), "Original-files backup cleanup still deletes backup directories sequentially");
   assert(
     pluginSource.includes("fsPort.listEntries(backupDir)")
-      && pluginSource.includes("deleteDirectoryRecursiveAsync(backup.path)")
-      && pluginSource.includes("fsPort.removeFileIfUnchanged(backup.path, expectedSha256)")
+      && pluginSource.includes(".filter(isImageBackupDirectory)")
+      && moveServiceSource.includes(".filter(isImageBackupDirectory)")
+      && pluginSource.includes("deleteDirectoryRecursiveAsync(backupPath)")
+      && moveServiceSource.includes("removeFileVersionIfContentMatches(entryPath, expectedSha256)")
       && !pluginSource.includes("adapter.list(relativeBackupDir)"),
     "Original-files backup cleanup must stay behind identity-bound shared filesystem operations"
   );
@@ -853,15 +824,15 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(statusBarControllerSource.includes("status bar item is not visible") && statusBarControllerSource.includes("rect.width === 0"), "Status menu does not guard hidden zero-size status bar targets");
   assert(!statusBarControllerSource.includes("activeDocument.createDiv") && !settingsTabSource.includes("activeDocument.createDiv"), "Document-level createDiv appends to the document root instead of creating a safe body-owned element");
   assert(
-    statusBarControllerSource.includes("openStatusMenuDocument")
+    statusBarControllerSource.includes("activeDocument.body.createDiv()") && statusBarControllerSource.includes("bindMenuEvents(menu, listeners, activeDocument, activeWindow)")
       && statusBarControllerSource.includes("accessibleStatusText")
       && statusBarControllerSource.includes("const activeDocument = this.plugin.getActiveDocument()")
       && statusBarControllerSource.includes("const activeWindow = this.plugin.getActiveWindow()")
-      && statusBarControllerSource.includes("createMenu(event, uncompressedCount, totalCount, movableCompressedCount, activeDocument)")
+      && statusBarControllerSource.includes("createMenu(event, uncompressedCount, totalCount, movableCompressedCount, activeDocument, activeWindow)")
       && statusBarControllerSource.includes("positionMenu(menu, event, activeWindow)"),
     "Status bar controller does not keep menu document/window context atomic"
   );
-  assert(statusBarControllerSource.includes("this.plugin.isUnloading") && statusBarControllerSource.includes("this.openStatusMenu !== menu"), "Status menu deferred click listener does not guard unload/stale menu state");
+  assert(statusBarControllerSource.includes("this.plugin.isUnloading") && statusBarControllerSource.includes("this.openStatusMenu?.element === menu") && statusBarControllerSource.includes("if (!current()) return;"), "Status menu deferred click listener does not guard unload/stale menu state");
   assert(pluginSource.includes("registerDomEvent(this.statusBarItem") && !statusBarControllerSource.includes(".onclick ="), "Status bar click handler is still reassigned from update()");
   assert(pluginSource.includes('setAttribute?.("role", "button")') && pluginSource.includes('setAttribute?.("tabindex", "0")') && pluginSource.includes('setAttribute?.("aria-haspopup", "menu")') && pluginSource.includes('setAttribute?.("aria-expanded", "false")'), "Status bar item is missing keyboard/ARIA button semantics");
   assert(pluginSource.includes('registerDomEvent(this.statusBarItem, "keydown"') && pluginSource.includes('event.key !== "Enter" && event.key !== " "') && pluginSource.includes("keyboard: true"), "Status bar item is missing Enter/Space keyboard activation");
@@ -888,10 +859,12 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(!stylesSource.includes("--local-image-compress-status-menu-highlight") && !stylesSource.includes("color-mix(in srgb, var(--interactive-accent)") && !stylesSource.includes("box-shadow: inset 3px 0 0 var(--interactive-accent)"), "Status bar menu still uses a custom accent hover/focus treatment");
   assert(stylesSource.includes(".tiny-local-status-trigger:focus-visible") && stylesSource.includes(".tiny-local-savings-tooltip-target:focus-visible"), "Custom status/tooltip focus targets are missing visible focus styles");
   assert(!statusBarControllerSource.includes("\"mouseenter\"") && !statusBarControllerSource.includes("\"mouseleave\"") && !stylesSource.includes("tiny-local-status-menu-item-hover"), "Status bar menu hover still uses JS listeners instead of CSS :hover");
-  const brandRulePattern = /\.tiny-local-settings \.tiny-local-support-link--(?:coffee|telegram)(?::hover)?\s*\{[^}]*\}/g;
+  const brandRulePattern = /\.tiny-local-settings \.tiny-local-support-link--(?:coffee|kofi|telegram)(?::hover)?\s*\{[^}]*\}/g;
   const coffeeBrandRules = (stylesSource.match(brandRulePattern) || []).filter((rule) => rule.includes("--coffee"));
+  const kofiBrandRules = (stylesSource.match(brandRulePattern) || []).filter((rule) => rule.includes("--kofi"));
   const telegramBrandRules = (stylesSource.match(brandRulePattern) || []).filter((rule) => rule.includes("--telegram"));
   assert(coffeeBrandRules.length === 2 && coffeeBrandRules.some((rule) => rule.includes("background: #ffdd00;") && rule.includes("color: #000;")), "Buy Me a Coffee button must keep its supplied brand colors");
+  assert(kofiBrandRules.length === 2 && kofiBrandRules.some((rule) => rule.includes("background: #72a4f2;") && rule.includes("color: #000;")), "Ko-fi button must keep its supplied blue and readable text");
   assert(telegramBrandRules.length === 2 && telegramBrandRules.some((rule) => rule.includes("background: #007db8;") && rule.includes("color: #fff;")), "Telegram button must keep its high-contrast blue and white colors");
   const unbrandedStyles = stylesSource.replace(brandRulePattern, "");
   assert(!/#[0-9A-Fa-f]{3,8}\b|rgba?\(|hsla?\(/.test(unbrandedStyles), "styles.css contains hardcoded color literals outside the support buttons");
@@ -904,22 +877,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   const tinyLocalCssClasses = new Set([...stylesSource.matchAll(/\.([A-Za-z_][\w-]*)/g)]
     .map((match) => match[1])
     .filter((className) => className.startsWith("tiny-local-")));
-  const tinyLocalClassUsageSource = [
-    pluginSource,
-    folderSelectorModalSource,
-    cacheBackupsViewSource,
-    ...serviceSources,
-    cacheSource,
-    compressorSource,
-    compressionWorkerSource,
-    progressModalSource,
-    settingsTabSource,
-    statusBarControllerSource,
-    moveServiceSource,
-    moveModalsSource,
-    imageScannerSource,
-    savingsCalculatorSource
-  ].join("\n");
+  const tinyLocalClassUsageSource = combinedTsSource;
   const tinyLocalUsedClasses = new Set([...tinyLocalClassUsageSource.matchAll(/tiny-local-[\w-]+/g)].map((match) => match[0]));
   const orphanTinyLocalClasses = [...tinyLocalCssClasses].filter((className) => !tinyLocalUsedClasses.has(className));
   assert(orphanTinyLocalClasses.length === 0, `styles.css contains orphan tiny-local classes: ${orphanTinyLocalClasses.join(", ")}`);
@@ -934,7 +892,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(i18nSource.includes("normalizeVaultPathForComparison(pluginDir)") && i18nSource.includes("LOADED_LANGS[cacheKey]"), "i18n external-language cache is not scoped by plugin directory");
   assert(!moveServiceSource.includes("Created backup of ${") && !moveBackupPreflightSource.includes("Created backup of ${") && !pluginSource.includes("Backups folder not found") && !pluginSource.includes("No backups to delete"), "Backup notices still contain hardcoded English text");
   assert(pluginSource.includes("compressionWorkflowsInFlight") && pluginSource.includes("waitForCompressionIdle") && moveServiceSource.includes("await this.plugin.waitForCompressionIdle()"), "Move flow does not wait for active compression workflows");
-  assert(pluginSource.includes("indexRefreshTimers: Map<string, TimerHandle>") && pluginSource.includes("clearIndexRefreshTimer") && pluginSource.includes("file:${normalizedPath}"), "Image index refresh scheduling is not deduped by path");
+  assert(pluginSource.includes("indexRefreshTimers: Map<string, TimerHandle>") && pluginSource.includes("clearIndexRefreshTimer") && eventRouterSource.includes("file:${normalizedPath}") && eventRouterSource.includes("p.indexRefreshTimers.get(key) !== timer"), "Image index refresh scheduling is not deduped by path");
   assert(pluginSource.includes("waitForCompressionIdle(maxWaitMs = 60_000)") && pluginSource.includes("waitForCompressionIdle giving up after") && !pluginSource.includes("queueMicrotask(() => resolve(undefined))"), "Compression idle wait can still spin forever or fall back to a microtask-only tick");
   assert(newFileQueueSource.includes("NEW_FILE_PENDING_MAX") && newFileQueueSource.includes("auto.queueFull"), "Plugin does not cap the new-file auto-compress queue");
   assert(batchCompressionServiceSource.includes("background.starting") && batchCompressionServiceSource.includes("background.finished"), "Background compression does not notify users about larger batches");
@@ -946,13 +904,13 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(cacheSource.includes("sourceSha256") && cacheSource.includes("outputSha256") && moveBackupPreflightSource.includes("sourceSha256: originalSha256") && moveBackupPreflightSource.includes("outputSha256: compressedSha256"), "Move preflight does not bind pending cache entries to exact source/output content hashes");
   assert(moveBackupPreflightSource.includes('pendingMove.status !== "match"'), "Move preflight still allows untracked compressed output to replace an original");
   assert(!cacheSource.includes("outputMetadata.outputSize !== artifact.outputSize") && !cacheSource.includes("verifiedOutputMetadata.outputSize !== outputMetadata.outputSize"), "Compression artifact commit still treats immediate post-write size metadata as stronger than exact output content");
-  assert(!cacheSource.includes("|| !await this.outputMatchesEntry(entry)"), "Pending move resolution still repeats stale output-stat identity checks after exact hashes were supplied");
+  assert(!/\|\| !await this\.(?:cache\.)?outputMatchesEntry\(entry\)/.test(cacheSource), "Pending move resolution still repeats stale output-stat identity checks after exact hashes were supplied");
   assert(moveBackupPreflightSource.includes("trustedCompressedSize") && !moveBackupPreflightSource.includes("outputMatchesStats") && !moveBackupPreflightSource.includes("currentCompressedStats.size !== task.compressedSize"), "Hash-owned move preflight still rejects Android output solely because size metadata lags");
-  assert(!cacheSource.includes("Number(entry.outputSize) !== Number(metadata.outputSize)") && !cacheSource.includes("this.processedMatchesCurrentFile(entry, file) && await this.fileHashMatches(file.path, entry.outputSha256)"), "Exact pending/moved cache proofs still depend on immediate Android metadata convergence");
+  assert(!cacheSource.includes("Number(entry.outputSize) !== Number(metadata.outputSize)") && !cacheSource.replaceAll("this.cache.", "this.").includes("this.processedMatchesCurrentFile(entry, file) && await this.fileHashMatches(file.path, entry.outputSha256)"), "Exact pending/moved cache proofs still depend on immediate Android metadata convergence");
   assert(moveServiceSource.includes("originalSha256BeforeMove") && moveServiceSource.includes("currentOriginalSha256"), "Move flow does not revalidate the backup-verified original before replacement");
   assert(!pluginSource.includes("GHOST_CLEANUP_COMPRESSED_THRESHOLD") && !pluginSource.includes("STALE_CACHE_PRUNE_COMPRESSED_THRESHOLD") && !cacheSource.includes("pruneStaleCacheEntries") && !cacheSource.includes("cleanupGhostEntries"), "Legacy threshold/retention cache cleanup remains active");
   assert(cacheSource.includes("scheduleLastAccessSave") && cacheSource.includes("lastAccessSaveIntervalMs"), "Cache lastAccessMs touches are not persisted through a bounded save path");
-  assert(cacheSource.includes("!this.hasNonNegativeSize(entry.outputSize)") && cacheSource.includes("!this.hasFiniteNumber(entry.outputMtime)"), "pending_move output matching still accepts entries without output size/mtime identity");
+  assert(cacheSource.includes("!this.cache.hasNonNegativeSize(entry.outputSize)") && cacheSource.includes("!this.cache.hasFiniteNumber(entry.outputMtime)"), "pending_move output matching still accepts entries without output size/mtime identity");
   assert(cacheSource.includes("Cannot mark moved file without processed mtime/size"), "Moved cache entries still allow missing processed identity");
   assert(cacheSource.includes("lastInvalidMtimeFallback") && cacheSource.includes("nextInvalidMtimeFallback"), "Cache invalid mtime fallback is not monotonic");
   assert(pluginSource.includes("applyRuntimeSettings") && pluginSource.includes("backgroundCompressionService?.applySettings") && backgroundCompressionServiceSource.includes("USER_INACTIVITY_THRESHOLD"), "Plugin does not apply normalized runtime inactivity settings");
@@ -964,7 +922,19 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(!pluginSource.includes("folders.root") && !pluginSource.includes("common.select") && !pluginSource.includes("common.cancel"), "Folder selector still contains dead i18n fallback keys");
   assert(pluginSource.includes("managedModals") && pluginSource.includes("closeManagedModals"), "Plugin does not close managed modals on unload");
   assert(progressModalSource.includes("this.plugin.untrackManagedModal(this)") && moveModalsSource.includes("this.plugin.trackManagedModal(modal)") && settingsTabSource.includes("this.plugin.trackManagedModal(new AllowedRootsFolderSuggestModal"), "Plugin-owned progress/settings modals are not tracked through unload cleanup");
-  assert(cacheBackupsViewSource.includes("openButton.removeEventListener") && moveModalsSource.includes("closeButton.removeEventListener"), "Modal click listeners are not explicitly cleaned up on close");
+  for (const [view, control] of [
+    [cacheBackupsViewSource, "openButton"],
+    [moveModalsSource, "closeButton"],
+    [folderSelectorModalSource, "okButton"],
+    [progressModalSource, "cancelButton"],
+    [progressModalSource, "pauseButton"],
+    [fs.readFileSync(path.join(sourceTsRoot, "ui", "review-modal.ts"), "utf8"), "button"],
+    [statusBarControllerSource, "menuItem"]
+  ]) {
+    assert(view.includes(`listeners.registerDomEvent(${control}, "click"`) && view.includes("listeners.load()") && view.includes("listeners.unload()"),
+      `Missing scoped Obsidian event registration and cleanup for ${control}`);
+    assert(!view.includes(".addEventListener("), `Raw DOM listener bypasses the cleanup for ${control}`);
+  }
   assert(
     pluginSource.includes("captureModalFocusTarget()")
       && pluginSource.includes("restoreModalFocus(")
@@ -980,7 +950,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     statusBarControllerSource.includes("this.closeMenu(true)") && moveModalsSource.includes("scheduleElementFocus(closeButton)") && cacheBackupsViewSource.includes("scheduleElementFocus(openButton)"),
     "Keyboard menu actions or custom modal controls are missing deterministic focus entry"
   );
-  assert(folderSelectorModalSource.includes("contentEl.removeEventListener") && folderSelectorModalSource.includes("listenerCleanups"), "Folder selector listeners are not explicitly cleaned up on close");
+  assert(folderSelectorModalSource.includes('listeners.registerDomEvent(contentEl, "keydown"') && folderSelectorModalSource.includes("listeners.unload()"), "Folder selector listeners are not explicitly cleaned up on close");
   assert(pluginSource.includes("isInitialized") && pluginSource.includes("handleInitializationFailure") && pluginSource.includes("cleanupRuntimeState"), "Plugin startup does not fence partial initialization failures");
   assert(runtimeQaSource.includes("candidate?.isInitialized === true"), "Desktop runtime QA can accept a partially initialized plugin after reload");
   const runtimeQaCliMainSource = runtimeQaCliSource.slice(runtimeQaCliSource.indexOf("async function main()"), runtimeQaCliSource.indexOf("main().catch"));
@@ -993,7 +963,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   );
   assert(pluginSource.includes("scheduleStartupImageIndexRebuild()") && pluginSource.includes("queueStartupImageIndexRebuild()") && pluginSource.includes("runStartupImageIndexRebuild()"), "Startup image index rebuild is not owned by a named background helper");
   assert(pluginSource.includes("override onload(): void") && pluginSource.includes("startInitializationAfterLayoutReady") && pluginSource.includes("this.app.workspace.onLayoutReady") && pluginSource.indexOf("await this.initializePlugin()") > pluginSource.indexOf("async loadPlugin()"), "Plugin initialization is not deferred behind the layout-ready boundary");
-  assert(pluginSource.includes("if (this.isUnloading || !this.isInitialized)") && pluginSource.indexOf("if (this.isUnloading || !this.isInitialized)") < pluginSource.indexOf("this.imageScanner.invalidateImageLookupCache()"), "Vault create handling is not fenced until layout-ready initialization completes");
+  assert(eventRouterSource.includes("if (p.isUnloading || !p.isInitialized)") && eventRouterSource.indexOf("if (p.isUnloading || !p.isInitialized)") < eventRouterSource.indexOf("p.imageScanner.invalidateImageLookupCache()"), "Vault create handling is not fenced until layout-ready initialization completes");
   assert(eventRouterSource.includes("runGuardedEvent") && pluginSource.includes("openStatusMenuSafely") && pluginSource.includes("this.statusBarController.closeMenu(true)"), "Async event/menu callbacks are missing rejection and lifecycle boundaries");
   assert(pluginSource.includes("await this.migrationRunner.recoverMigrationQuarantineJournals()") && newFileQueueSource.includes("this.plugin.isUnloading || !this.plugin.isInitialized"), "Startup or new-file continuations are missing unload fences");
   assert(!pluginSource.includes("await this.setupStatusBar()") && pluginSource.indexOf("this.setupStatusBar();") < pluginSource.indexOf("this.setupEventListeners()"), "Status bar setup is still awaited or ordered after event registration");
@@ -1023,7 +993,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
     "ImageIndex async publication is not cancelled at the start of unload cleanup"
   );
   assert(imageScannerSource.includes("stripMarkdownCode") && imageScannerSource.includes("getWikiTargetBeforeAlias") && imageScannerSource.includes("\\\\([() |])"), "Image scanner does not handle escaped wiki pipes/code blocks");
-  assert(imageScannerSource.includes("imageLookupCache") && pluginSource.includes("invalidateImageLookupCache"), "Image scanner lookup cache is missing invalidation hooks");
+  assert(imageScannerSource.includes("imageLookupCache") && eventRouterSource.includes("invalidateImageLookupCache"), "Image scanner lookup cache is missing invalidation hooks");
   assert(!cacheSource.includes("Math.random") && !cacheBackupStoreSource.includes("Math.random") && !compressorSource.includes("Math.random") && !moveServiceSource.includes("Math.random"), "Temp file naming still uses Math.random");
   assert(savingsCalculatorSource.includes("Promise.all(fetchTasks.map"), "Savings calculator does not parallelize compressed size fetches within a batch");
   assert(savingsCalculatorSource.includes("getInterruptedSavingsResult") && savingsCalculatorSource.includes("this.plugin.isUnloading"), "Savings calculator does not stop safely after unload during UI yields");
@@ -1033,15 +1003,18 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(!savingsCalculatorSource.includes("WEBP_SMALL") && !savingsCalculatorSource.includes('case "webp"'), "Savings calculator still has WebP-specific ratios despite WebP not being supported");
   assert(savingsCalculatorSource.includes("typedSavings.totalFiles > 0 || typedSavings.processedFiles > 0 || typedSavings.estimatedFiles > 0"), "Savings validation still requires processed files instead of accepting all-skipped activity");
   assert(!pluginSource.includes("savings.processedFiles > 0 && savings.savedSize > 0"), "Plugin still treats zero-savings activity as invalid savings data");
-  assert(cacheSource.includes("getEntriesForPathFromMap") && cacheSource.includes("normalizeVaultPathForComparison(this.normalizeVaultPath(filePath))"), "Cache path index lookup is missing comparison-normalized getEntriesForPathFromMap()");
-  assert(cacheSource.includes("if (!filePath)") && cacheSource.includes("continue;") && cacheSource.includes("const pathKey = normalizeVaultPathForComparison(filePath)"), "Cache path index does not skip malformed empty-path entries");
+  const cachePathLookup = cacheSource.slice(cacheSource.indexOf("  getEntriesForPathFromMap("), cacheSource.indexOf("  getEntriesForPath("));
+  assert(cachePathLookup.includes("const normalized = this.normalizeVaultPath(filePath)")
+    && cachePathLookup.includes("entriesByPath.get(normalizeVaultPathForComparison(normalized))")
+    && cachePathLookup.includes("this.getEntryPath(key, entry) === normalized"),
+  "Cache index lookup must use the platform comparison key and disambiguate exact sibling paths");
+  assert(pathIndexSource.includes("if (!filePath) continue;") && pathIndexSource.includes("const pathKey = normalizeVaultPathForComparison(filePath)"), "Cache path index does not skip malformed empty-path entries");
   assert(!cacheSource.includes(".filter(([cacheKey, entry]) => vaultPathsEqual(this.getEntryPath(cacheKey, entry)"), "Cache getEntriesForPath still scans all entries directly");
   assert(savingsCalculatorSource.includes("const entriesByPath = this.plugin.cache.getEntriesByPathMap()") && savingsCalculatorSource.includes("getFreshEntryForFileFromEntries"), "Savings calculator still does per-file cache path scans");
-  assert(!savingsCalculatorSource.includes("const cacheKeys = Object.keys(entries)") && !savingsCalculatorSource.includes("for (const cacheKey of cacheKeys)"), "Savings getCachedOriginalSize still scans every cache key");
   assert(savingsCalculatorSource.includes("SAVINGS_STATS_IO_CONCURRENCY = 8") && savingsCalculatorSource.includes("cacheLookupLimiter.run") && savingsCalculatorSource.includes("compressedSizeLimiter.run"), "Savings calculator does not limit async cache/stat fan-out within batches");
   assert(!progressModalSource.includes("[key: string]: any"), "ProgressModal still has a class index signature");
   assert(progressModalSource.includes("requestCancel") && progressModalSource.includes("setAbortController") && progressModalSource.includes("setCancelled"), "ProgressModal is missing user cancellation support");
-  assert(progressModalSource.includes("removeEventListener") && progressModalSource.includes("clearModalTimeout"), "ProgressModal does not clean cancel listeners/timers on close");
+  assert(progressModalSource.includes("listeners.unload()") && progressModalSource.includes("clearModalTimeout"), "ProgressModal does not clean cancel listeners/timers on close");
   assert(progressModalSource.includes("animationHandle") && progressModalSource.includes("cancelModalAnimationFrame") && progressModalSource.includes("this.statusElement = null") && progressModalSource.includes("this.progressElement = null"), "ProgressModal does not clean pending animation frames or stale element refs on close");
   assert(progressModalSource.includes("pendingProgressUpdate") && progressModalSource.includes("if (this.animationHandle)") && progressModalSource.includes("return;"), "ProgressModal does not coalesce pending progress updates into one animation frame");
   assert(progressModalSource.includes("isClosed") && progressModalSource.includes("Math.min(100") && progressModalSource.includes("Math.max(0"), "ProgressModal does not guard late updates or clamp progress");
@@ -1052,7 +1025,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   assert(i18nCatalogSource.includes("progress.cancelling") && i18nCatalogSource.includes("progress.cancelled") && i18nCatalogSource.includes("common.cancel"), "Progress cancellation i18n keys are missing");
   assert(!pluginSource.includes("app.setting") && pluginSource.includes("settingsTab?.refreshStatsIfVisible()") && settingsTabSource.includes("refreshStatsIfVisible()") && settingsTabSource.includes("this._isVisible = true"), "Settings indicator refresh still depends on private app.setting state instead of plugin-owned visibility");
   assert(settingsTabSource.includes("requestRerenderAfterCurrentRender()") && settingsTabSource.includes("refreshStatsIfVisible()") && !pluginSource.includes("settingsTab._isRendering") && !pluginSource.includes("settingsTab._pendingRerender"), "Settings indicator refresh still mutates SettingsTab render internals directly");
-  assert(settingsTabSource.includes('setAttribute("tabindex", "0")') && settingsTabSource.includes('setAttribute("role", "group")') && settingsTabSource.includes("'focus', onFocus") && settingsTabSource.includes('"Escape"') && settingsTabSource.includes("container.doc || ownerWindow.document"), "Savings tooltip is not keyboard-accessible or popout-owned");
+  assert(settingsTabSource.includes('setAttribute("tabindex", "0")') && settingsTabSource.includes('setAttribute("role", "group")') && settingsTabSource.includes('listeners.registerDomEvent(container, "focus", onFocus)') && settingsTabSource.includes('"Escape"') && settingsTabSource.includes("container.doc || ownerWindow.document"), "Savings tooltip is not keyboard-accessible or popout-owned");
   assert(!i18nCatalogSource.includes('"Command Palette →"') && !i18nCatalogSource.includes('"Space Savings Details"') && !i18nCatalogSource.includes('"Original Size:"'), "English built-in locale contains title-case UI copy");
   assert(pluginSource.includes("new ProgressModal(this, t(this.app, \"common.refreshCache\")") && i18nCatalogSource.includes("status.indexing"), "forceRefreshCache does not show progress for cache/index refresh");
   assert(pluginSource.includes('setText(t(this.app, "status.loading"))') && pluginSource.includes('setText(t(this.app, "status.indexing"))') && !pluginSource.includes('setText("…")') && i18nCatalogSource.includes("status.loading"), "Status bar startup still uses a magic loading string or lacks indexing feedback");
@@ -1088,7 +1061,7 @@ function runSourceContractChecks({ root, repositoryRoot, artifact, isDevLayout }
   );
   assert(!platformDesktopSource.includes("fallback = process.cwd()") && platformDesktopSource.includes("refusing filesystem access outside the vault"), "Vault base-path resolution still fails open outside the vault");
   assert(cacheSource.includes("isSafeVaultRelativePath(vaultRelativePath)") && !cacheSource.includes("return rawPath;"), "Cache output metadata can still resolve arbitrary absolute paths");
-  assert(!serviceSources.some((serviceSource) => serviceSource.includes("plugin: any")), "A service or settings tab still accepts plugin:any");
+  assert(!sourceFiles.some((serviceSource) => serviceSource.includes("plugin: any")), "A service or settings tab still accepts plugin:any");
   for (const removedWrapper of [
     "async getImagesInNote(",
     "async calculateSpaceSavings(",

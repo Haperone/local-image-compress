@@ -340,7 +340,7 @@ class MobileFsPort implements FsPort {
       const observedTargetHash = targetStat
         ? await this.fileSha256HexBounded(target, "Replacement target", options?.bufferedOperationToken)
         : null;
-      if (options?.expectedTargetSha256 && observedTargetHash !== options.expectedTargetSha256) {
+      if (targetStat && options?.expectedTargetSha256 && observedTargetHash !== options.expectedTargetSha256) {
         throw new Error(`Replacement target changed before transaction start: ${target}`);
       }
       const rollbackPath = targetStat
@@ -359,7 +359,7 @@ class MobileFsPort implements FsPort {
         phase: "prepared"
       };
       const journalPath = this.getReplacementJournalPath(journal);
-      await this.writeReplacementJournal(journalPath, journal);
+      await this.writeReplacementJournal(journalPath, journal, options?.bufferedOperationToken);
       try {
         let capturedRollbackHash: string | null = null;
         if (rollbackPath) {
@@ -417,10 +417,10 @@ class MobileFsPort implements FsPort {
           return { leftoverRollbackPath: rollbackStillExists ? rollbackPath : null };
         }
         if (recoveryError) {
-          throw new Error(`Mobile replacement recovery failed at ${journalPath}. ${getErrorMessage(recoveryError)}`);
+          throw new Error(`Mobile replacement recovery failed at ${journalPath}. ${getErrorMessage(recoveryError)}`, { cause: error });
         }
         if (unresolvedTarget) {
-          throw new Error(`Mobile replacement conflict retained for recovery at ${journalPath}. ${getErrorMessage(error)}`);
+          throw new Error(`Mobile replacement conflict retained for recovery at ${journalPath}. ${getErrorMessage(error)}`, { cause: error });
         }
         throw error;
       }
@@ -436,7 +436,7 @@ class MobileFsPort implements FsPort {
         return { removed: false, retainedConflictPath: null };
       }
       let journalPath: string | null = null;
-      let quarantinePath: string | null = null;
+      let quarantinePath: string;
       try {
         quarantinePath = await this.moveFileToUniqueSibling(sourcePath, {
           beforeMove: async (reservedQuarantinePath) => {
@@ -889,10 +889,12 @@ class MobileFsPort implements FsPort {
           || REPLACEMENT_JOURNAL_FILE_PATTERN.test(vaultBasename(resolvedPath))));
   }
 
-  private async writeReplacementJournal(journalPath: string, journal: MobileReplacementJournal): Promise<void> {
+  private async writeReplacementJournal(journalPath: string, journal: MobileReplacementJournal, token?: BufferedOperationToken): Promise<void> {
     const serialized = this.serializeReplacementJournal(journal);
+    if (journal.phase === "prepared") this.parseReplacementJournal(serialized, journalPath);
     await this.mkdir(REPLACEMENT_JOURNAL_DIR);
     if (await this.adapter.exists(journalPath)) {
+      if (journal.phase === "prepared") throw new Error(`Mobile replacement journal already exists: ${journalPath}`);
       await this.adapter.process(journalPath, (current) => {
         const existing = this.parseReplacementJournal(current, journalPath);
         if (this.getReplacementJournalPath(existing) !== journalPath
@@ -906,6 +908,9 @@ class MobileFsPort implements FsPort {
       return;
     }
     await this.adapter.write(journalPath, serialized);
+    if (journal.phase === "prepared" && await this.readText(journalPath, token) !== serialized) {
+      throw new Error(`Mobile replacement journal readback failed: ${journalPath}`);
+    }
   }
 
   private serializeReplacementJournal(journal: MobileReplacementJournal): string {

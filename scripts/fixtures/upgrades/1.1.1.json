@@ -1,0 +1,83 @@
+{
+  "version": "1.1.1",
+  "rev": "6c25463",
+  "files": [
+    {
+      "path": "Фото/окно.jpg",
+      "size": 40000,
+      "mtime": 1797477597710.4377,
+      "byte": 66
+    },
+    {
+      "path": "Фото/ночь.png",
+      "size": 1200,
+      "mtime": 1797477597595.17,
+      "byte": 65
+    }
+  ],
+  "settings": {
+    "pngQuality": {
+      "min": 65,
+      "max": 80
+    },
+    "jpegQuality": 77,
+    "allowedRoots": [
+      "Фото"
+    ],
+    "outputFolder": "Compressed",
+    "autoCompressNewFiles": false,
+    "autoBackgroundCompression": false,
+    "autoBackgroundThreshold": 50,
+    "inactivityThresholdMinutes": 2,
+    "autoBackupsRetentionEnabled": false,
+    "autoBackupsRetentionDays": 30,
+    "autoMoveCompressedEnabled": false,
+    "autoMoveCompressedThreshold": 50
+  },
+  "cache": {
+    "entries": {
+      "v2:404f85f2a8896314fbbd1055e30b68953e4f1cad670b9202192846c455ccf16b": {
+        "path": "Фото/окно.jpg",
+        "md5": "87c841b873fc8af2a3fc677f014a1be5",
+        "mtime": 1797477597594,
+        "timestamp": 1797477597711,
+        "lastAccessMs": 1797477597803,
+        "originalSize": 80000,
+        "sourceMtime": 1797477597594,
+        "sourceSize": 80000,
+        "state": "moved",
+        "stateUpdatedAt": 1797477597711,
+        "pendingSince": 1797477597648,
+        "outputPath": "Compressed/Фото/окно.jpg",
+        "outputMtime": 1797477597647,
+        "outputSize": 40000,
+        "mutationRevision": {
+          "counter": 2,
+          "ownerId": "48868-1797477597598-cd50f765ed5f467281ede8d2ef4186dd"
+        },
+        "processedMtime": 1797477597710,
+        "processedSize": 40000
+      },
+      "v2:c83cc0433aef87fbae0530640a4f4a24ec90e63fd25187322d7cd8923c1a1dd4": {
+        "path": "Фото/ночь.png",
+        "md5": "60f1a26612dc049ce3e00fe917b6475d",
+        "mtime": 1797477597595.17,
+        "timestamp": 1797477597758,
+        "lastAccessMs": 1797477597758,
+        "state": "skipped",
+        "stateUpdatedAt": 1797477597758,
+        "skipReason": "too_small",
+        "originalSize": 1200,
+        "sourceMtime": 1797477597595,
+        "sourceSize": 1200,
+        "sourceSha256": "8ced84488e1ea81e8cc3ec1a25f5b849de902601bef557b6ec65f9de2982bece",
+        "mutationRevision": {
+          "counter": 1,
+          "ownerId": "48868-1797477597598-cd50f765ed5f467281ede8d2ef4186dd"
+        }
+      }
+    },
+    "tombstones": {},
+    "version": "2.0.0"
+  }
+}

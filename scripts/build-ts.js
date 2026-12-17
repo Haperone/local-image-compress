@@ -66,6 +66,7 @@ function buildWithCliFallback() {
       "--external:path",
       "--external:crypto",
       "--external:stream/promises",
+      "--external:timers/promises",
       `--alias:virtual:compression-worker=./${path.relative(root, workerSourceModulePath).replace(/\\/g, "/")}`,
       `--outfile=${mainBundlePath}`,
       `--banner:js=${generatedBanner}`,
@@ -126,7 +127,8 @@ async function buildWithApi() {
       "fs",
       "path",
       "crypto",
-      "stream/promises"
+      "stream/promises",
+      "timers/promises"
     ],
     plugins: [
       {

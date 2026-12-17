@@ -8,8 +8,7 @@ import type { CompressedFileRecord } from "../move-service";
 export type BackupPreflightTask = {
   compressedFile: CompressedFileRecord;
   skipped: boolean;
-  reconciled?: boolean;
-  failed?: boolean;
+  landed?: { cacheKey: string; outputSha256: string; originalSize: number };
   originalPath?: string;
   backupFilePath?: string;
   compressedBackupPath?: string;
@@ -21,6 +20,17 @@ export type BackupPreflightTask = {
   compressedSha256?: string;
   ownedBackupFiles?: Array<{ path: string; sha256: string }>;
 };
+
+export interface MoveBackupPlan {
+  tasks: BackupPreflightTask[];
+  backupDir: string;
+  backupBytes: number;
+  stagingBytes: number;
+  replacements: number;
+  reconciliations: number;
+  conflicts: number;
+  availableBytes: number | null;
+}
 
 type CompleteBackupPreflightTask = BackupPreflightTask & {
   skipped: false;
@@ -70,14 +80,14 @@ export class MoveBackupPreflight {
   }
 
   private async runBufferedPair<T, U>(left: () => Promise<T>, right: () => Promise<U>): Promise<[T, U]> {
-    if (this.plugin.getPlatformPorts().fs.sync === null) {
+    if (this.plugin.settings.resourceSaver || this.plugin.getPlatformPorts().fs.sync === null) {
       return [await left(), await right()];
     }
     return await Promise.all([left(), right()]);
   }
 
   private async runCopyPair(left: () => Promise<void>, right: () => Promise<void>): Promise<void> {
-    if (this.plugin.getPlatformPorts().fs.sync === null) {
+    if (this.plugin.settings.resourceSaver || this.plugin.getPlatformPorts().fs.sync === null) {
       await left();
       await right();
       return;
@@ -89,7 +99,165 @@ export class MoveBackupPreflight {
     }
   }
 
-  async createBackupBeforeMove(compressedFiles: CompressedFileRecord[]) {
+  // This phase may hash files, but must not create directories, reconcile a
+  // previous move, remove duplicates or change cache state before confirmation.
+  async planBackup(compressedFiles: CompressedFileRecord[]): Promise<MoveBackupPlan> {
+    const moveService = this.plugin.moveService;
+    const ports = this.plugin.getPlatformPorts();
+    const backupDir = this.plugin.getBackupStoragePaths().originalFilesBackups;
+    const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const randomSuffix = await randomHexSuffix(16);
+    const backupPath = ports.fs.joinPath(backupDir, `backup-${timestamp}-${randomSuffix}`);
+
+    const prepassLimiter = new ConcurrencyLimiter(moveService.getIOConcurrency());
+    const tasks = await Promise.all(compressedFiles.map((compressedFile) => prepassLimiter.run(async (): Promise<BackupPreflightTask> => {
+      if (moveService.isUnloading()) {
+        return this.skipForUnload(compressedFile);
+      }
+      const originalPath = compressedFile.originalPath || await moveService.findOriginalFileForCompressed(compressedFile);
+      if (moveService.isUnloading()) {
+        return this.skipForUnload(compressedFile);
+      }
+      if (!originalPath) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
+        return { compressedFile, skipped: true };
+      }
+      if (await moveService.pathsReferToSameFile(compressedFile.compressedPath, originalPath)) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.selfMove");
+        return { compressedFile, skipped: true };
+      }
+      const [originalStats, compressedStats] = await Promise.all([
+        ports.fs.stat(originalPath).catch(() => null),
+        ports.fs.stat(compressedFile.compressedPath).catch(() => null)
+      ]);
+      if (moveService.isUnloading()) {
+        return this.skipForUnload(compressedFile);
+      }
+      if (!originalStats) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
+        return { compressedFile, skipped: true };
+      }
+      if (!compressedStats) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.compressedMissingBeforeBackup");
+        return { compressedFile, skipped: true };
+      }
+      const relativeToVault = moveService.toVaultRelativeSafe(originalPath);
+      const compressedRelativePath = moveService.toVaultRelativeSafe(compressedFile.compressedPath);
+      // Defensive: originals/compressed are expected inside the vault (allowed roots). Refuse to
+      // back up a path that escapes the vault root, so an edge/crafted path cannot traverse out of
+      // the timestamped backup directory.
+      const pathEscapesVault = (relativePath: string) =>
+        isAbsoluteFilesystemPath(relativePath) || relativePath.split(/[\\/]/).some((segment) => segment === "..");
+      if (pathEscapesVault(relativeToVault) || pathEscapesVault(compressedRelativePath)) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
+        return { compressedFile, skipped: true };
+      }
+      const [originalSha256, compressedSha256] = await this.runBufferedPair(
+        () => ports.hash.fileSha256Hex(originalPath),
+        () => ports.hash.fileSha256Hex(compressedFile.compressedPath)
+      );
+      if (moveService.isUnloading()) {
+        return this.skipForUnload(compressedFile);
+      }
+      const pendingMove = await this.plugin.cache.resolvePendingMoveEntry({
+        path: normalizeVaultPath(relativeToVault),
+        stat: { mtime: originalStats.mtimeMs, size: originalStats.size },
+        sourceSha256: originalSha256,
+        outputSha256: compressedSha256
+      }, normalizeVaultPath(compressedRelativePath));
+      if (pendingMove.status === "landed" && pendingMove.cacheKey && pendingMove.entry?.outputSha256) {
+        return {
+          compressedFile, skipped: false, originalPath,
+          landed: {
+            cacheKey: pendingMove.cacheKey,
+            outputSha256: pendingMove.entry.outputSha256,
+            originalSize: pendingMove.entry.originalSize ?? originalStats.size
+          }
+        };
+      }
+      if (pendingMove.status !== "match") {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.externalModification");
+        return { compressedFile, skipped: true };
+      }
+      const trustedCompressedSize = Number(pendingMove.entry?.outputSize);
+      if (!Number.isFinite(trustedCompressedSize) || trustedCompressedSize < 0) {
+        compressedFile.moveSkipReason = moveService.getMoveText("move.skip.externalModification");
+        return { compressedFile, skipped: true };
+      }
+      if (pendingMove.cacheKey && pendingMove.entry?.outputSha256) {
+        compressedFile.cacheEntryKey = pendingMove.cacheKey;
+        compressedFile.cacheEntryOutputSha256 = pendingMove.entry.outputSha256;
+      }
+      compressedFile.size = trustedCompressedSize;
+      return {
+        compressedFile,
+        originalPath,
+        skipped: false,
+        backupFilePath: ports.fs.joinPath(backupPath, "originals", relativeToVault),
+        compressedBackupPath: ports.fs.joinPath(backupPath, "compressed", compressedRelativePath),
+        originalSize: originalStats.size,
+        originalMtimeMs: originalStats.mtimeMs,
+        originalSha256,
+        compressedSize: trustedCompressedSize,
+        compressedMtimeMs: compressedStats.mtimeMs,
+        compressedSha256
+      };
+    })));
+    let backupBytes = 0, stagingBytes = 0, replacements = 0, reconciliations = 0;
+    for (const task of tasks) {
+      if (this.isCompleteBackupTask(task)) {
+        replacements++;
+        backupBytes += task.originalSize + task.compressedSize;
+        // MoveService installs serially, so only one extra stage exists at once.
+        stagingBytes = Math.max(stagingBytes, task.compressedSize);
+      } else if (task.landed) {
+        reconciliations++;
+      }
+    }
+    const availableBytes = await ports.fs.availableBytes?.(backupDir) ?? null;
+    return {
+      tasks, backupDir, backupBytes, stagingBytes, availableBytes, replacements, reconciliations,
+      conflicts: tasks.length - replacements - reconciliations
+    };
+  }
+
+  private async reconcileLanded(task: BackupPreflightTask) {
+    const { compressedFile, originalPath, landed } = task;
+    const moveService = this.plugin.moveService;
+    if (!landed || !originalPath || !moveService.isAllowedOriginalPath(originalPath) || moveService.isUnloading()) return false;
+    const { cacheKey, outputSha256, originalSize } = landed;
+    const ports = this.plugin.getPlatformPorts();
+    const relativeToVault = moveService.toVaultRelativeSafe(originalPath);
+    const compressedRelativePath = moveService.toVaultRelativeSafe(compressedFile.compressedPath);
+    const currentStats = await ports.fs.stat(originalPath);
+    if (!currentStats) {
+      return false;
+    }
+    const committed = await this.plugin.cache.markProcessedFileMoved(
+      relativeToVault,
+      currentStats,
+      originalSize,
+      compressedRelativePath,
+      { cacheKey, outputSha256 }
+    );
+    if (!committed) {
+      return false;
+    }
+    try {
+      const cleanup = await ports.fs.removeFileIfUnchanged(compressedFile.compressedPath, outputSha256);
+      if (cleanup.retainedConflictPath) {
+        console.warn(getLogTag(this.plugin), "Landed-move duplicate changed during cleanup; newer output retained:", cleanup.retainedConflictPath);
+      }
+    } catch (error) {
+      if (getErrorCode(error) !== "ENOENT") {
+        console.warn(getLogTag(this.plugin), `Landed-move duplicate cleanup failed for ${compressedFile.name}:`, error);
+      }
+    }
+    await this.plugin.cache.compactPath(relativeToVault);
+    return true;
+  }
+
+  async createBackupBeforeMove(compressedFiles: CompressedFileRecord[], prepared?: MoveBackupPlan) {
     const moveService = this.plugin.moveService;
     const result = {
       backupCreated: false,
@@ -107,126 +275,18 @@ export class MoveBackupPreflight {
         return result;
       }
       const ports = this.plugin.getPlatformPorts();
-      const backupDir = this.plugin.getBackupStoragePaths().originalFilesBackups;
-      const timestamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const randomSuffix = await randomHexSuffix(16);
-      const backupPath = ports.fs.joinPath(backupDir, `backup-${timestamp}-${randomSuffix}`);
-
-      const prepassLimiter = new ConcurrencyLimiter(moveService.getIOConcurrency());
-      const tasks = await Promise.all(compressedFiles.map((compressedFile) => prepassLimiter.run(async (): Promise<BackupPreflightTask> => {
-        if (moveService.isUnloading()) {
-          return this.skipForUnload(compressedFile);
-        }
-        const originalPath = compressedFile.originalPath || await moveService.findOriginalFileForCompressed(compressedFile);
-        if (moveService.isUnloading()) {
-          return this.skipForUnload(compressedFile);
-        }
-        if (!originalPath) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
-          return { compressedFile, skipped: true };
-        }
-        if (await moveService.pathsReferToSameFile(compressedFile.compressedPath, originalPath)) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.selfMove");
-          return { compressedFile, skipped: true };
-        }
-        const [originalStats, compressedStats] = await Promise.all([
-          ports.fs.stat(originalPath).catch(() => null),
-          ports.fs.stat(compressedFile.compressedPath).catch(() => null)
-        ]);
-        if (moveService.isUnloading()) {
-          return this.skipForUnload(compressedFile);
-        }
-        if (!originalStats) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
-          return { compressedFile, skipped: true };
-        }
-        if (!compressedStats) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.compressedMissingBeforeBackup");
-          return { compressedFile, skipped: true };
-        }
-        const relativeToVault = moveService.toVaultRelativeSafe(originalPath);
-        const compressedRelativePath = moveService.toVaultRelativeSafe(compressedFile.compressedPath);
-        // Defensive: originals/compressed are expected inside the vault (allowed roots). Refuse to
-        // back up a path that escapes the vault root, so an edge/crafted path cannot traverse out of
-        // the timestamped backup directory.
-        const pathEscapesVault = (relativePath: string) =>
-          isAbsoluteFilesystemPath(relativePath) || relativePath.split(/[\\/]/).some((segment) => segment === "..");
-        if (pathEscapesVault(relativeToVault) || pathEscapesVault(compressedRelativePath)) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.originalMissingBeforeBackup");
-          return { compressedFile, skipped: true };
-        }
-        const [originalSha256, compressedSha256] = await this.runBufferedPair(
-          () => ports.hash.fileSha256Hex(originalPath),
-          () => ports.hash.fileSha256Hex(compressedFile.compressedPath)
-        );
-        if (moveService.isUnloading()) {
-          return this.skipForUnload(compressedFile);
-        }
-        const pendingMove = await this.plugin.cache.resolvePendingMoveEntry({
-          path: normalizeVaultPath(relativeToVault),
-          stat: { mtime: originalStats.mtimeMs, size: originalStats.size },
-          sourceSha256: originalSha256,
-          outputSha256: compressedSha256
-        }, normalizeVaultPath(compressedRelativePath));
-        if (pendingMove.status === "landed") {
-          const cacheKey = pendingMove.cacheKey;
-          const outputSha256 = pendingMove.entry?.outputSha256;
-          const currentStats = await ports.fs.stat(originalPath);
-          if (!cacheKey || !outputSha256 || !currentStats) {
-            return { compressedFile, skipped: false, failed: true };
-          }
-          const committed = await this.plugin.cache.markProcessedFileMoved(
-            relativeToVault,
-            currentStats,
-            pendingMove.entry?.originalSize ?? originalStats.size,
-            compressedRelativePath,
-            { cacheKey, outputSha256 }
-          );
-          if (!committed) {
-            return { compressedFile, skipped: false, failed: true };
-          }
-          try {
-            const cleanup = await ports.fs.removeFileIfUnchanged(compressedFile.compressedPath, outputSha256);
-            if (cleanup.retainedConflictPath) {
-              console.warn(getLogTag(this.plugin), "Landed-move duplicate changed during cleanup; newer output retained:", cleanup.retainedConflictPath);
-            }
-          } catch (error) {
-            if (getErrorCode(error) !== "ENOENT") {
-              console.warn(getLogTag(this.plugin), `Landed-move duplicate cleanup failed for ${compressedFile.name}:`, error);
-            }
-          }
-          await this.plugin.cache.compactPath(relativeToVault);
-          return { compressedFile, skipped: false, reconciled: true };
-        }
-        if (pendingMove.status !== "match") {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.externalModification");
-          return { compressedFile, skipped: true };
-        }
-        const trustedCompressedSize = Number(pendingMove.entry?.outputSize);
-        if (!Number.isFinite(trustedCompressedSize) || trustedCompressedSize < 0) {
-          compressedFile.moveSkipReason = moveService.getMoveText("move.skip.externalModification");
-          return { compressedFile, skipped: true };
-        }
-        if (pendingMove.cacheKey && pendingMove.entry?.outputSha256) {
-          compressedFile.cacheEntryKey = pendingMove.cacheKey;
-          compressedFile.cacheEntryOutputSha256 = pendingMove.entry.outputSha256;
-        }
-        compressedFile.size = trustedCompressedSize;
-        return {
-          compressedFile,
-          originalPath,
-          skipped: false,
-          backupFilePath: ports.fs.joinPath(backupPath, "originals", relativeToVault),
-          compressedBackupPath: ports.fs.joinPath(backupPath, "compressed", compressedRelativePath),
-          originalSize: originalStats.size,
-          originalMtimeMs: originalStats.mtimeMs,
-          originalSha256,
-          compressedSize: trustedCompressedSize,
-          compressedMtimeMs: compressedStats.mtimeMs,
-          compressedSha256
-        };
-      })));
-
+      const plan = prepared ?? await this.planBackup(compressedFiles);
+      const { tasks, backupDir } = plan;
+      const available = prepared ? await ports.fs.availableBytes?.(backupDir) ?? null : plan.availableBytes;
+      if (available !== null && available < plan.backupBytes + plan.stagingBytes) {
+        new obsidian.Notice(t(this.plugin.app, "space.insufficient"));
+        result.skippedCount = compressedFiles.length;
+        return result;
+      }
+      if (moveService.isUnloading() || !this.plugin.cache.isAcceptingWrites()) {
+        result.skippedCount = compressedFiles.length;
+        return result;
+      }
       const backupDirs = new Set<string>();
       for (const task of tasks) {
         if (this.isCompleteBackupTask(task)) {
@@ -234,17 +294,18 @@ export class MoveBackupPreflight {
           backupDirs.add(ports.fs.dirnamePath(task.compressedBackupPath));
         }
       }
-      await Promise.all(Array.from(backupDirs).map((dir) => ports.fs.mkdir(dir)));
-
       const limiter = new ConcurrencyLimiter(moveService.getIOConcurrency());
+      await Promise.all(Array.from(backupDirs, (dir) => limiter.run(async () => await ports.fs.mkdir(dir))));
       await Promise.all(tasks.map((task) => limiter.run(async () => {
         const compressedFile = task.compressedFile;
-        if (task.reconciled) {
-          result.reconciledCount++;
-          return;
-        }
-        if (task.failed) {
-          result.errorCount++;
+        if (task.landed) {
+          try {
+            if (await this.reconcileLanded(task)) result.reconciledCount++;
+            else result.errorCount++;
+          } catch (error) {
+            result.errorCount++;
+            console.warn(getLogTag(this.plugin), "Failed to verify a previously moved image:", error);
+          }
           return;
         }
         if (task.skipped) {
@@ -263,6 +324,11 @@ export class MoveBackupPreflight {
           return;
         }
         try {
+          if (moveService.isUnloading() || !moveService.isAllowedOriginalPath(task.originalPath)) {
+            compressedFile.moveSkipReason = moveService.getMoveText("move.skip.externalModification");
+            result.skippedCount++;
+            return;
+          }
           const [currentOriginalStats, currentCompressedStats] = await Promise.all([
             ports.fs.stat(task.originalPath),
             ports.fs.stat(compressedFile.compressedPath)
@@ -289,7 +355,14 @@ export class MoveBackupPreflight {
             result.skippedCount++;
             return;
           }
-          if (currentCompressedSha256 !== task.compressedSha256) {
+          const pending = await this.plugin.cache.resolvePendingMoveEntry({
+            path: task.originalPath,
+            stat: { mtime: currentOriginalStats.mtimeMs, size: currentOriginalStats.size },
+            sourceSha256: currentOriginalSha256,
+            outputSha256: currentCompressedSha256
+          }, compressedFile.compressedPath);
+          if (currentCompressedSha256 !== task.compressedSha256 || pending.status !== "match"
+            || pending.cacheKey !== compressedFile.cacheEntryKey) {
             compressedFile.moveSkipReason = moveService.getMoveText("move.skip.compressedContentChangedDuringBackup");
             result.skippedCount++;
             return;

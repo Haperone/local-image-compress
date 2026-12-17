@@ -49,6 +49,7 @@ function compileRunner() {
     if (request === "obsidian") {
       return new Proxy({
         apiVersion: "test-app",
+        Component: require("./smoke/mock-dom").Component,
         Platform: { isMobile: true, isAndroidApp: true, isIosApp: false },
         TFile: MockTFile,
         TFolder: MockTFolder,
@@ -220,6 +221,7 @@ async function createFixture(sessionId) {
           .reverse();
       }
     },
+    batchCompressionService: { lastReport: null },
     compressor: {
       getOutputPath(filePath, outputFolder) { return `${normalize(outputFolder)}/${normalize(filePath)}`; },
       async compress(file) { return { success: false, skipReason: `mock:${file.path}` }; }
@@ -256,6 +258,48 @@ async function runCase(MobileQaRunner, sessionId, scenarios, isCancellationReque
   return { fixture, report: await runner.run() };
 }
 
+async function checkRibbonMenu(scenario) {
+  // This window has its own element constructor and no Obsidian instanceOf extension.
+  class Element {
+    constructor(role) { this.role = role; this.ownerDocument = doc; this.isConnected = true; this.textContent = role; }
+    getAttribute(key) { return key === "role" ? this.role : "Menu"; }
+    getBoundingClientRect() { return { width: 44, height: 44 }; }
+  }
+  const doc = {
+    defaultView: { HTMLElement: Element, setTimeout: (callback) => callback() },
+    querySelector: (selector) => selector === ".tiny-local-status-menu" ? menu : ribbon,
+    querySelectorAll: () => items
+  };
+  const ribbon = new Element("button");
+  ribbon.getBoundingClientRect = () => ({ width: 0, height: 0 });
+  const menu = new Element("menu");
+  const items = [new Element("menuitem"), new Element("menuitem")];
+  menu.querySelectorAll = () => items;
+  const anchors = [];
+  const plugin = {
+    getActiveDocument: () => doc,
+    getActiveWindow: () => doc.defaultView,
+    statusBarController: {
+      showMenu({ target, returnFocusTo }) {
+        assert.equal(returnFocusTo, ribbon);
+        const { width, height } = target.getBoundingClientRect();
+        anchors.push([width, height]);
+      },
+      closeMenu() {}
+    }
+  };
+  items[0].click = () => plugin.compressImagesInNote();
+  items[1].click = () => plugin.compressAllImages();
+  const result = await scenario.run({ plugin });
+  assert.equal(result.dispatchedActions, 2);
+  assert.equal(result.triggerVisible, false);
+  assert.deepEqual(anchors, [[44, 44], [44, 44]]);
+  items[0].ownerDocument = {};
+  await assert.rejects(scenario.run({ plugin }), /invalid owner/);
+  assert.equal(Object.hasOwn(plugin, "compressImagesInNote"), false);
+  assert.equal(Object.hasOwn(plugin, "compressAllImages"), false);
+}
+
 async function main() {
   const listeners = new Map();
   global.window = {
@@ -266,7 +310,8 @@ async function main() {
     removeEventListener(type, listener) { if (listeners.get(type) === listener) listeners.delete(type); },
     dispatchQaEvent(type, event) { listeners.get(type)?.(event); }
   };
-  const { MobileQaRunner, MobileQaSessionStore, detectMobileQaCapabilities, getMobileQaMoveBackupProofPaths, verifyMobileQaBackupTree } = compileRunner();
+  const { MobileQaRunner, MobileQaSessionStore, detectMobileQaCapabilities, getMobileQaMoveBackupProofPaths, verifyMobileQaBackupTree, scenarioDefinitions } = compileRunner();
+  await checkRibbonMenu(scenarioDefinitions().find((scenario) => scenario.id === "M12"));
 
   const zeroRectRibbon = { isConnected: true, getBoundingClientRect() { return { width: 0, height: 0 }; } };
   const collapsedRibbonCapabilities = detectMobileQaCapabilities({
@@ -362,8 +407,6 @@ async function main() {
   assert.match(runnerSource, /fixtures: Map<string, string>/, "Mobile QA fixtures retain mutable TFile objects");
   assert.match(runnerSource, /const autoMovePath = autoMove\.path/, "Mobile QA auto-move does not capture a stable path before replacement");
   assert.match(runnerSource, /const createdBackups = backups\.filter\(\(backupName\) => !backupsBefore\.has\(backupName\)\)/, "Mobile QA M07 still rejects backups created by earlier scenarios");
-  assert.match(runnerSource, /const menuTarget = triggerVisible[\s\S]*\? ribbonCandidate[\s\S]*height: 44[\s\S]*width: 44/, "Collapsed mobile ribbon does not use the QA-only visible menu anchor");
-  assert.equal((runnerSource.match(/showMenu\(\{ target: menuTarget, returnFocusTo: ribbonCandidate \}\)/g) || []).length, 2, "Mobile QA menu checks do not consistently use the selected anchor");
 
   const failed = await runCase(MobileQaRunner, "2".repeat(32), [
     { id: "T01", name: "failure", async run() { throw new Error("expected failure"); } }

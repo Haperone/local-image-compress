@@ -3,7 +3,7 @@ import { Cache } from "./cache";
 import { ConcurrencyLimiter } from "./concurrency-limiter";
 import { Compressor } from "./compressor";
 import { BackgroundCompressionService } from "./background-compression-service";
-import { getBackupStoragePaths, type BackupStoragePaths } from "./backup-storage";
+import { getBackupStoragePaths, isImageBackupDirectory, type BackupStoragePaths } from "./backup-storage";
 import { ImageIndex } from "./image-index";
 import { ImageScanner } from "./image-scanner";
 import { getCurrentLang, preloadExternalLanguages, t } from "./i18n";
@@ -19,6 +19,7 @@ import { FolderSelectorModal } from "./services/folder-selector-modal";
 import { NewFileQueue } from "./services/new-file-queue";
 import { CacheBackupsView } from "./services/cache-backups-view";
 import { ContextMenus } from "./services/context-menus";
+import { minimumImageBytes } from "./services/batch-review";
 import { BatchCompressionService, type CompressionBatchOptions } from "./services/batch-compression-service";
 import { MoveBackupPreflight } from "./services/move-backup-preflight";
 import { MoveModals } from "./services/move-modals";
@@ -27,11 +28,12 @@ import {
   getPlatformWorkerPoolSize,
   getCompressionSettingsKeyForSnapshot,
   INTERNAL_PLUGIN_GUARD_TIMEOUT_MS,
+  cloneSettings,
   normalizeSettings,
   type LocalImageCompressSettings
 } from "./settings";
 import { SettingsTab } from "./settings-tab";
-import { getActiveDocumentForApp, getActiveWindowForApp, getLogTag, getPluginName, isAllowedByRoots, isInsideOutputFolder, isSafeVaultRelativePath, sanitizeErrorForUser, normalizeOutputFolder, normalizeVaultPath, normalizeVaultPathRoot, vaultBasename } from "./utils";
+import { getActiveDocumentForApp, getActiveWindowForApp, getLogTag, getPluginName, isAllowedByRoots, isExternalFile, isInsideOutputFolder, isSafeVaultRelativePath, sanitizeErrorForUser, normalizeOutputFolder, normalizeVaultPath, normalizeVaultPathRoot, vaultBasename } from "./utils";
 import type { CompressionBatchResult, CompressionResult, CompressionSuccessResult, CompressionValidationResult, TimerHandle } from "./types";
 
 type ManagedModal = { close: () => void };
@@ -69,9 +71,11 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   readonly BACKGROUND_COMPRESSION_NOTICE_COOLDOWN_MS: number;
   backgroundCompressionNoticeAt: number;
   compressionLimiter: ConcurrencyLimiter;
+  private pendingWorkerLimit: number | null = null;
   pluginsToDisableDuringCompression: string[];
   pluginGuardService: PluginGuardService;
   moveService: MoveService;
+  private readonly eventRouter = new EventRouter(this);
   imageScanner: ImageScanner;
   savingsCalculator: SavingsCalculator;
   backgroundCompressionService: BackgroundCompressionService;
@@ -91,6 +95,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   isInitialized: boolean;
   initializationError: unknown;
   override settings: LocalImageCompressSettings;
+  private settingsLoadFailed = false;
   cache!: Cache;
   compressor!: Compressor;
   statusBarItem: HTMLElement | null;
@@ -206,7 +211,9 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     console.error(getLogTag(this), "Plugin initialization failed:", error);
     try {
       this.statusBarItem?.hide?.();
-      new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "init.failed")}`, 10000);
+      if (!this.settingsLoadFailed) {
+        new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "init.failed")}`, 10000);
+      }
     } catch (noticeError) {
       console.warn(getLogTag(this), "Failed to show initialization failure notice:", noticeError);
     }
@@ -214,7 +221,10 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   }
 
   cleanupRuntimeState() {
+    this.batchCompressionService.lastReport = null;
     this.imageIndex?.cancelPendingWork();
+    this.savingsCalculator.invalidateStats();
+    this.eventRouter.clearPendingOutputs();
     this.statusBarController?.closeMenu?.();
     this.settingsTab?.dispose();
     this.closeManagedModals();
@@ -229,7 +239,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
       console.error(getLogTag(this), "Failed to flush cache on unload:", error);
     }
     this.backgroundCompressionService.cleanup();
-    if (this.statusUpdateTimer) {
+    if (this.statusUpdateTimer !== null) {
       this.clearWindowTimeout(this.statusUpdateTimer);
       this.statusUpdateTimer = null;
     }
@@ -260,6 +270,9 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     if (this.isUnloading) {
       return;
     }
+    if (this.settingsLoadFailed || this.getSettingsPersistenceState().owner !== this) {
+      throw new Error("Cannot initialize the plugin without the current settings");
+    }
     await this.getPlatformPorts().fs.recoverInterruptedReplacement();
     if (this.isUnloading) {
       return;
@@ -268,9 +281,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     if (this.isUnloading) {
       return;
     }
-    this.compressionLimiter = new ConcurrencyLimiter(
-      getPlatformWorkerPoolSize(obsidian.Platform.isMobile === true, this.getActiveWindow().navigator?.hardwareConcurrency)
-    );
+    this.compressionLimiter = new ConcurrencyLimiter(this.getWorkerLimit());
     await this.migrateLegacyPluginData();
     if (this.isUnloading) {
       return;
@@ -282,6 +293,8 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     }
     this.cache.compressionSettingsProvider = (file, skipReason) => this.getCompressionSettingsKey(file, skipReason);
     this.cache.isUnloadingProvider = () => this.isUnloading;
+    this.cache.isBusyProvider = () => this.compressionWorkflowsInFlight > 0 ||
+      this.compressionJobsInFlight > 0 || this.moveService.moveOperationInProgress;
     if (this.cache.brokenCacheBackupPath) {
       new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "cache.corruptSaved")} ${vaultBasename(this.cache.brokenCacheBackupPath)}`);
     }
@@ -298,12 +311,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
 
   scheduleStartupMaintenance() {
     const key = "startup-maintenance";
-    this.clearIndexRefreshTimer(key);
-    const timer = this.setWindowTimeout(async () => {
-      this.indexRefreshTimers?.delete(key);
-      await this.runStartupMaintenance();
-    }, 1000);
-    this.indexRefreshTimers?.set(key, timer);
+    this.eventRouter.scheduleIndexTask(key, 1000, async () => await this.runStartupMaintenance());
   }
 
   scheduleStartupImageIndexRebuild() {
@@ -312,12 +320,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
 
   queueStartupImageIndexRebuild() {
     const key = "startup-image-index";
-    this.clearIndexRefreshTimer(key);
-    const timer = this.setWindowTimeout(async () => {
-      this.indexRefreshTimers?.delete(key);
-      await this.runStartupImageIndexRebuild();
-    }, 0);
-    this.indexRefreshTimers?.set(key, timer);
+    this.eventRouter.scheduleIndexTask(key, 0, async () => await this.runStartupImageIndexRebuild());
   }
 
   async runStartupImageIndexRebuild() {
@@ -366,7 +369,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     try {
       const count = await this.moveService.getCompressedFilesCount();
       if (count >= (this.settings.autoMoveCompressedThreshold || 1)) {
-        await this.moveService.moveCompressedToFiles();
+        await this.moveService.moveCompressedToFiles("automatic");
       }
     } catch (e) {
       console.error(getLogTag(this), 'tryAutoMoveCompressed error:', e);
@@ -459,11 +462,11 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     }
     await this.imageIndex.rename(file, oldPath, this.cache);
   }
-  async refreshImageIndexProcessedStates() {
+  async refreshImageIndexProcessedStates(paths?: Iterable<string>) {
     if (this.isUnloading || !this.imageIndex || !this.cache) {
       return;
     }
-    await this.imageIndex.refreshProcessedStates(this.cache);
+    await this.imageIndex.refreshProcessedStates(this.cache, paths);
   }
   removeImageIndexFile(filePath: string) {
     if (!this.isUnloading) {
@@ -472,81 +475,22 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   }
   clearIndexRefreshTimer(key: string) {
     const existing = this.indexRefreshTimers?.get(key);
-    if (existing) {
+    if (existing !== undefined) {
       this.clearWindowTimeout(existing);
       this.indexRefreshTimers.delete(key);
     }
   }
   scheduleImageIndexRefresh(filePath: string | null | undefined, reason = "index-refresh") {
-    if (this.isUnloading || !filePath) {
-      return;
-    }
-    const normalizedPath = normalizeVaultPathRoot(filePath);
-    const key = `file:${normalizedPath}`;
-    this.clearIndexRefreshTimer(key);
-    const timer = this.setWindowTimeout(async () => {
-      this.indexRefreshTimers?.delete(key);
-      if (this.isUnloading) {
-        return;
-      }
-      const freshFile = this.app.vault.getAbstractFileByPath(normalizedPath);
-      if (freshFile) {
-        await this.updateImageIndexForFile(freshFile);
-      } else {
-        this.removeImageIndexFile(normalizedPath);
-      }
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleStatusBarUpdate(reason);
-    }, 250);
-    this.indexRefreshTimers?.set(key, timer);
+    this.eventRouter.scheduleFileRefresh(filePath, reason);
   }
-  scheduleImageIndexProcessedRefresh(reason = "processed-refresh") {
-    if (this.isUnloading) {
-      return;
-    }
-    const key = `processed:${reason}`;
-    this.clearIndexRefreshTimer(key);
-    const timer = this.setWindowTimeout(async () => {
-      this.indexRefreshTimers?.delete(key);
-      if (this.isUnloading) {
-        return;
-      }
-      await this.refreshImageIndexProcessedStates();
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleStatusBarUpdate(reason);
-    }, 250);
-    this.indexRefreshTimers?.set(key, timer);
+  scheduleImageIndexProcessedRefresh(reason = "processed-refresh", outputs?: string[]) {
+    this.eventRouter.scheduleProcessedRefresh(reason, outputs);
   }
   isOutputFolderPath(filePath: string | null | undefined) {
     return isInsideOutputFolder(filePath || "", this.getOutputFolder());
   }
-  scheduleStatusBarUpdate(_reason = "change") {
-    if (this.isUnloading) {
-      return;
-    }
-    const now = Date.now();
-    if (!this.statusUpdateFirstQueuedAt) {
-      this.statusUpdateFirstQueuedAt = now;
-    }
-    if (this.statusUpdateTimer && now - this.statusUpdateFirstQueuedAt < this.statusUpdateMaxWaitMs) {
-      return;
-    }
-    const delay = now - this.statusUpdateFirstQueuedAt >= this.statusUpdateMaxWaitMs ? 0 : this.statusUpdateDebounceMs;
-    if (this.statusUpdateTimer) {
-      this.clearWindowTimeout(this.statusUpdateTimer);
-    }
-    this.statusUpdateTimer = this.setWindowTimeout(async () => {
-      this.statusUpdateTimer = null;
-      this.statusUpdateFirstQueuedAt = 0;
-      if (this.isUnloading) {
-        return;
-      }
-      await this.statusBarController.update();
-    }, delay);
+  scheduleStatusBarUpdate(reason = "change") {
+    this.eventRouter.scheduleStatusBarUpdate(reason);
   }
   async runLimitedCompression<T>(task: () => Promise<T>): Promise<T> {
     this.compressionJobsInFlight++;
@@ -554,6 +498,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
       return await this.compressionLimiter.run(task);
     } finally {
       this.compressionJobsInFlight--;
+      if (this.pendingWorkerLimit !== null) this.applyPendingWorkerLimit();
     }
   }
   async waitForCompressionIdle(maxWaitMs = 60_000): Promise<boolean> {
@@ -587,7 +532,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     return await this.pluginGuardService.withDisabled(this.pluginsToDisableDuringCompression, task);
   }
   setupEventListeners() {
-    new EventRouter(this).registerAll();
+    this.eventRouter.registerAll();
   }
   async handleLocaleConfigChanged() {
     if (this.isUnloading || !this.isInitialized) {
@@ -619,97 +564,16 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     }
   }
   async handleVaultCreate(file: obsidian.TAbstractFile) {
-    if (this.isUnloading || !this.isInitialized) {
-      return;
-    }
-    this.imageScanner.invalidateImageLookupCache();
-    if (this.isOutputFolderPath(file?.path)) {
-      await this.refreshImageIndexProcessedStates();
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleImageIndexProcessedRefresh("vault-create-output");
-    } else {
-      await this.updateImageIndexForFile(file);
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleImageIndexRefresh(file?.path, "vault-create-stabilized");
-    }
-    this.scheduleStatusBarUpdate("vault-create");
-    await this.handleNewFile(file);
+    await this.eventRouter.handleVaultCreate(file);
   }
   async handleVaultDelete(file: obsidian.TAbstractFile) {
-    if (this.isUnloading || !this.isInitialized) {
-      return;
-    }
-    this.imageScanner.invalidateImageLookupCache();
-    this.cancelPendingNewFileCompression(file?.path);
-    if (this.isOutputFolderPath(file?.path)) {
-      await this.refreshImageIndexProcessedStates();
-      if (this.isUnloading) {
-        return;
-      }
-    } else {
-      this.removeImageIndexFile(file?.path);
-    }
-    await this.cache.compactDeletedPath(file?.path);
-    if (this.isUnloading) {
-      return;
-    }
-    this.scheduleStatusBarUpdate("vault-delete");
+    await this.eventRouter.handleVaultDelete(file);
   }
   async handleVaultRename(file: obsidian.TAbstractFile, oldPath: string) {
-    if (this.isUnloading || !this.isInitialized) {
-      return;
-    }
-    this.imageScanner.invalidateImageLookupCache();
-    this.cancelPendingNewFileCompression(oldPath);
-    if (file instanceof obsidian.TFile && this.isImageFile(file) && !this.isOutputFolderPath(file.path) && !this.isOutputFolderPath(oldPath)) {
-      if (!await this.cache.renameCacheEntries(oldPath, file.path)) {
-        console.warn(getLogTag(this), `Cache rename was not durably committed: ${oldPath} -> ${file.path}`);
-      }
-      if (this.isUnloading) {
-        return;
-      }
-    }
-    if (this.isOutputFolderPath(file?.path) || this.isOutputFolderPath(oldPath)) {
-      await this.refreshImageIndexProcessedStates();
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleImageIndexProcessedRefresh("vault-rename-output");
-    } else {
-      await this.renameImageIndexFile(file, oldPath);
-      if (this.isUnloading) {
-        return;
-      }
-      this.scheduleImageIndexRefresh(file?.path, "vault-rename-stabilized");
-    }
-    this.scheduleStatusBarUpdate("vault-rename");
+    await this.eventRouter.handleVaultRename(file, oldPath);
   }
   async handleVaultModify(file: obsidian.TAbstractFile) {
-    if (this.isUnloading || !this.isInitialized) {
-      return;
-    }
-    const isOutputPath = this.isOutputFolderPath(file?.path);
-    const indexUpdatePromise = isOutputPath
-      ? this.refreshImageIndexProcessedStates()
-      : this.updateImageIndexForFile(file);
-    await indexUpdatePromise;
-    if (this.isUnloading) {
-      return;
-    }
-    if (isOutputPath) {
-      this.scheduleImageIndexProcessedRefresh("vault-modify-output");
-    } else {
-      this.scheduleImageIndexRefresh(file?.path, "vault-modify-stabilized");
-    }
-    this.scheduleStatusBarUpdate("vault-modify");
-    if (this.newFileQueue.hasPendingOrTimer(file?.path)) {
-      this.cancelPendingNewFileCompression(file?.path);
-      await this.handleNewFile(file);
-    }
+    await this.eventRouter.handleVaultModify(file);
   }
   async runCompressionBatch(files: obsidian.TFile[], options: CompressionBatchOptions = {}): Promise<CompressionBatchResult> {
     return await this.batchCompressionService.runCompressionBatch(files, options);
@@ -918,9 +782,21 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
       if (this.getSettingsPersistenceState().owner !== this) {
         return;
       }
+      if (loadedSettings == null) {
+        // A missing file is a first install. A present file without settings must not enable defaults.
+        const fs = this.getPlatformPorts().fs;
+        if (await fs.stat(fs.joinPath(this.getPluginDirectory(), "data.json"))) {
+          throw new Error("Existing settings did not load");
+        }
+      } else if (typeof loadedSettings !== "object" || Array.isArray(loadedSettings)) {
+        throw new Error("Invalid settings data");
+      }
       this.settings = normalizeSettings(loadedSettings);
+      this.settingsLoadFailed = false;
     } catch (error) {
-      console.error(getLogTag(this), "Failed to load settings; using defaults:", error);
+      // Defaults have no folder restrictions. Never start automation or persist them after a read failure.
+      this.settingsLoadFailed = true;
+      console.error(getLogTag(this), "Failed to load settings:", error);
       this.settings = normalizeSettings(undefined);
       new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "settings.loadFailed")}`, 10000);
     }
@@ -928,12 +804,12 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   }
   async saveSettings() {
     const persistenceState = this.getSettingsPersistenceState();
-    if (persistenceState.owner !== this) {
+    if (this.settingsLoadFailed || persistenceState.owner !== this) {
       return;
     }
     // Re-normalize before save because UI/event mutations can temporarily violate settings invariants.
     const settingsSnapshot = normalizeSettings(this.settings);
-    this.settings = settingsSnapshot;
+    this.settings = cloneSettings(settingsSnapshot);
     this.applyRuntimeSettings();
     if (!await this.persistSettingsSnapshot(settingsSnapshot)) {
       return;
@@ -948,7 +824,29 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     }
     this.scheduleStatusBarUpdate("settings");
   }
+  private getWorkerLimit() {
+    return getPlatformWorkerPoolSize(
+      obsidian.Platform.isMobile === true,
+      this.getActiveWindow().navigator?.hardwareConcurrency,
+      this.settings.resourceSaver
+    );
+  }
+  private applyPendingWorkerLimit() {
+    const limit = this.pendingWorkerLimit;
+    // Shrinking a pool terminates its excess workers. Never do so while a job
+    // is in flight or waiting for a permit on the current limiter.
+    if (limit === null || this.isUnloading || this.compressionJobsInFlight > 0) return;
+    this.pendingWorkerLimit = null;
+    if (this.compressionLimiter.getLimit() === limit) return;
+    try {
+      this.compressor.resize(limit);
+      this.compressionLimiter = new ConcurrencyLimiter(limit);
+    } catch (error) {
+      console.warn(getLogTag(this), "Failed to resize idle compression workers:", error);
+    }
+  }
   applyRuntimeSettings() {
+    this.savingsCalculator.invalidateStats();
     this.backgroundCompressionService?.applySettings(
       this.settings.autoBackgroundThreshold ?? 50,
       (this.settings.inactivityThresholdMinutes ?? 2) * 60 * 1000
@@ -957,6 +855,10 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
       this.pluginGuardService.operationTimeoutMs = INTERNAL_PLUGIN_GUARD_TIMEOUT_MS;
     }
     this.compressor?.applySettings?.(this.settings);
+    if (this.compressor) {
+      this.pendingWorkerLimit = this.getWorkerLimit();
+      this.applyPendingWorkerLimit();
+    }
   }
   getOutputFolder() {
     // Empty string is not a valid output folder, so this fallback intentionally uses || instead of ??.
@@ -984,9 +886,9 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     const extension = typeof (file as Partial<obsidian.TFile> | null)?.extension === "string"
       ? (file as Partial<obsidian.TFile>).extension?.toLowerCase()
       : "";
-    return !!extension && this.SUPPORTED_IMAGE_EXTENSIONS.includes(extension);
+    return !!extension && this.SUPPORTED_IMAGE_EXTENSIONS.includes(extension) && !isExternalFile(file);
   }
-  async isImageFileAndNotCompressed(file: obsidian.TFile) {
+  async isImageFileAndNotCompressed(file: obsidian.TFile, entriesByPath?: ReturnType<Cache["getEntriesByPathMap"]>) {
     if (!this.isImageFile(file)) {
       return false;
     }
@@ -997,15 +899,29 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     if (!this.isAllowedPath(file.path)) {
       return false;
     }
-    const isAlreadyCompressed = await this.cache.isFileAlreadyProcessed(file);
+    const isAlreadyCompressed = await this.cache.isFileAlreadyProcessed(file, entriesByPath);
     return !isAlreadyCompressed;
   }
   async filterUnprocessedImageFiles(files: obsidian.TFile[], concurrency = PLUGIN_ASYNC_FILTER_CONCURRENCY) {
+    if (files.length === 0) {
+      return [];
+    }
+    // Share only the selection snapshot. Compression validates against live state again.
+    const entriesByPath = this.cache.getEntriesByPathMap();
+    if (this.settings.resourceSaver) concurrency = 1;
     const limiter = new ConcurrencyLimiter(concurrency);
-    const checkedFiles = await Promise.all(files.map((file) =>
-      limiter.run(async () => await this.isImageFileAndNotCompressed(file) ? file : null)
-    ));
-    return checkedFiles.filter((file): file is obsidian.TFile => file !== null);
+    const selected: obsidian.TFile[] = [];
+    // Bound queued promises and preserve Vault order even if hashes finish out of order.
+    const windowSize = limiter.getLimit() * 4;
+    for (let start = 0; start < files.length && !this.isUnloading; start += windowSize) {
+      const checked = await Promise.all(files.slice(start, start + windowSize).map((file) =>
+        limiter.run(async () => await this.isImageFileAndNotCompressed(file, entriesByPath) ? file : null)
+      ));
+      for (const file of checked) {
+        if (file) selected.push(file);
+      }
+    }
+    return this.isUnloading ? [] : selected;
   }
   /**
    * Returns every supported image file that is in scope for this plugin.
@@ -1046,26 +962,26 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   // ========================================================================
   async validateFileForCompression(file: obsidian.TFile): Promise<CompressionValidationResult> {
     if (!this.isImageFile(file)) {
-      return { valid: false, error: t(this.app, "compress.error.unsupportedFormat") };
+      return { valid: false, reason: "unsupported", error: t(this.app, "compress.error.unsupportedFormat") };
     }
     if (!this.isAllowedPath(file.path)) {
-      return { valid: false, error: t(this.app, "validation.pathNotAllowed") };
+      return { valid: false, reason: "outside", error: t(this.app, "validation.pathNotAllowed") };
     }
     if (this.isOutputFolderPath(file.path)) {
-      return { valid: false, error: t(this.app, "validation.outputFolder") };
+      return { valid: false, reason: "output", error: t(this.app, "validation.outputFolder") };
     }
     const isAlreadyCompressed = await this.cache.isFileAlreadyProcessed(file);
     if (isAlreadyCompressed) {
-      return { valid: false, error: t(this.app, "validation.alreadyCompressed") };
+      return { valid: false, reason: "already_processed", error: t(this.app, "validation.alreadyCompressed") };
     }
     const extension = String(file.extension || "").toLowerCase();
-    const minSize = extension === "png" ? 5 * 1024 : 10 * 1024;
+    const minSize = minimumImageBytes(extension);
     if (file.stat.size < minSize) {
       if (!await this.cache.addSkippedEntry(file.path, "too_small")) {
         throw new Error(`Skipped cache entry was not durably committed: ${file.path}`);
       }
       await this.runPostCommitMaintenance("too-small image index update", async () => await this.updateImageIndexForFile(file));
-      return { valid: false, error: `${t(this.app, "validation.tooSmall")} (${file.stat.size} ${t(this.app, "validation.bytes")})`, skipped: true };
+      return { valid: false, reason: "too_small", error: `${t(this.app, "validation.tooSmall")} (${file.stat.size} ${t(this.app, "validation.bytes")})`, skipped: true };
     }
     return { valid: true };
   }
@@ -1081,7 +997,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
           if (this.isUnloading) {
             return;
           }
-          if (this.moveService.moveOperationInProgress) {
+          if (this.moveService.moveOperationInProgress || !this.cache.isAcceptingWrites()) {
             new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "progress.skipped")}`);
             return;
           }
@@ -1191,7 +1107,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
           if (this.isUnloading) {
             return;
           }
-          if (this.moveService.moveOperationInProgress) {
+          if (this.moveService.moveOperationInProgress || !this.cache.isAcceptingWrites()) {
             return;
           }
           this.compressionWorkflowsInFlight++;
@@ -1244,8 +1160,8 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
   async compressAllImages() {
     await this.batchCompressionService.compressAllImages();
   }
-  async processBatchCompression(files: obsidian.TFile[], title: string) {
-    await this.batchCompressionService.processBatchCompression(files, title);
+  async processBatchCompression(files: obsidian.TFile[], title: string, review = false) {
+    await this.batchCompressionService.processBatchCompression(files, title, review);
   }
   // ========================================================================
   // FOLDER SELECTION
@@ -1271,13 +1187,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
     };
   }
   async getStatsSnapshot() {
-    const imageStats = await this.savingsCalculator.collectImageStats(this.getAllImageFiles());
-    const compressedFilesCount = await this.moveService.getCompressedFilesCount();
-    return {
-      ...imageStats,
-      cacheStats: this.cache.getCacheStats(),
-      compressedFilesCount
-    };
+    return await this.savingsCalculator.getStatsSnapshot();
   }
   
   async updateSavingsIndicatorInSettings() {
@@ -1320,8 +1230,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
 
   async clearOriginalFilesBackups() {
     try {
-      const ports = this.getPlatformPorts();
-      const fsPort = ports.fs;
+      const fsPort = this.getPlatformPorts().fs;
       const backupDir = this.getBackupStoragePaths().originalFilesBackups;
 
       if (!await fsPort.exists(backupDir)) {
@@ -1329,12 +1238,7 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
         return;
       }
 
-      const backups = (await fsPort.listEntries(backupDir)).map((entry) => ({
-        path: fsPort.joinPath(backupDir, entry.name),
-        isDirectory: entry.isDirectory,
-        isFile: entry.isFile,
-        isSymbolicLink: entry.isSymbolicLink
-      }));
+      const backups = (await fsPort.listEntries(backupDir)).filter(isImageBackupDirectory);
 
       if (backups.length === 0) {
         new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "backups.imagesFolder.noneToDelete")}`);
@@ -1343,28 +1247,17 @@ export default class LocalImageCompressPlugin extends obsidian.Plugin {
 
       const backupDeleteLimiter = new ConcurrencyLimiter(PLUGIN_BACKUP_DELETE_CONCURRENCY);
       const deleteResults = await Promise.allSettled(backups.map((backup) => backupDeleteLimiter.run(async () => {
-        if (backup.isDirectory) {
-          if (!await this.moveService.deleteDirectoryRecursiveAsync(backup.path)) {
-            throw new Error(`Backup directory changed during cleanup: ${backup.path}`);
-          }
-          return true;
+        const backupPath = fsPort.joinPath(backupDir, backup.name);
+        if (!await this.moveService.deleteDirectoryRecursiveAsync(backupPath)) {
+          throw new Error(`Backup directory changed during cleanup: ${backupPath}`);
         }
-        if (!backup.isFile || backup.isSymbolicLink) {
-          throw new Error(`Unsupported backup entry retained: ${backup.path}`);
-        }
-        const expectedSha256 = await ports.hash.fileSha256Hex(backup.path);
-        const removal = await fsPort.removeFileIfUnchanged(backup.path, expectedSha256);
-        if (!removal.removed) {
-          throw new Error(`Backup file changed during cleanup: ${backup.path}`);
-        }
-        return false;
       })));
       const failedDelete = deleteResults.find((result) => result.status === "rejected");
       if (failedDelete) {
         throw failedDelete.reason;
       }
-      const deletedCount = deleteResults.filter((result) => result.status === "fulfilled" && result.value).length;
-      
+      const deletedCount = backups.length;
+
       new obsidian.Notice(`${getPluginName(this)}: ${t(this.app, "backups.imagesFolder.deletedCount", { count: deletedCount })}`);
       
     } catch (error) {

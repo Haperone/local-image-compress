@@ -53,6 +53,7 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 | JPEG 品質 | JPEG 壓縮品質 | 1-95 | `85` |
 | 允許的根目錄 | 允許壓縮的相對路徑。留空 = 整個儲存庫 | 字串清單 | 留空 |
 | 輸出資料夾 | 儲存壓縮檔案的資料夾 | 字串 | `Compressed` |
+| 節省資源 | 每次壓縮一張圖片，並限制同時檢查的檔案數量。圖片品質維持不變。 | 布林值 | `false` |
 | 自動壓縮新檔案 | 新圖片加入時壓縮 | 布林值 | `false` |
 | 背景壓縮 | 閒置時在背景壓縮 | 布林值 | `true` |
 | 背景壓縮門檻 | 自動啟動所需的未壓縮圖片數量 | 10-1000 | `50` |
@@ -67,6 +68,10 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 1. 壓縮檔案儲存在 `Compressed` 中，並保留原始路徑結構。
 2. 快取記錄已處理檔案及原始大小，以避免重複壓縮並正確計算節省量。
 3. 若原始檔案位於允許的根目錄中，“移動壓縮檔案”會將檔案從 `Compressed` 移回原始位置。移動前會建立備份。
+
+手動啟動批次壓縮前，可以查看預計節省的空間。你可以暫停、繼續或取消佇列。設定中會顯示本次工作階段最後一批檔案被略過的原因，以及各資料夾和格式節省的空間。
+
+手動移動前，請檢查會被取代的檔案和備份所需的空間。你可以在不變更歷史記錄的情況下檢查記錄，並在確認還原前比較備份與目前的歷史記錄。
 
 通常會略過很小的檔案（PNG `<5KB`，JPEG `<10KB`）。
 
@@ -130,7 +135,10 @@ Read in your language: [English](https://github.com/Haperone/local-image-compres
 預設儲存在 `Compressed`。若要取代原圖，請使用“移動壓縮檔案”。
 
 **如何計算節省量？**
-快取包含原始與輸出大小時，計算結果準確。對於未壓縮的 PNG/JPEG，外掛採用比例設有上限的保守估算；需要時從磁碟讀取目前壓縮檔案大小。
+外掛會比較圖片壓縮前後的大小。如果舊紀錄缺少原始大小，估計值會標上 `~`。已略過及尚未處理的圖片不會計入節省的空間。
+
+**更新時如何保留設定和歷史紀錄？**
+請保留外掛資料夾中的 `data.json` 和 `tinyLocal-cache.json`。手動更新時，只需替換 `main.js`、`manifest.json` 和 `styles.css`。
 
 ### 授權
 GPL-3.0-or-later. 第三方授權與聲明：[THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md)。

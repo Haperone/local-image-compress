@@ -1,5 +1,5 @@
 import type { LocalImageCompressSettings } from "./settings";
-import { WorkerSlot, type WasmBytes, type WorkerFactory, type WorkerFormat, type WorkerHostApp } from "./worker-slot";
+import { WorkerSlot, type WasmBytes, type WorkerFactory, type WorkerFormat } from "./worker-slot";
 import type { TimerHandle } from "./types";
 
 type SlotWaiter = {
@@ -19,13 +19,13 @@ export class WorkerPool {
   destroyed: boolean;
   private destroyError: Error | null;
   private staggeredInitQueue: WorkerSlot[];
+  private initializationRequested = false;
   private staggeredInitActive: boolean;
   private staggeredInitTimer: TimerHandle | null;
   private readonly MAX_WAITERS = 5000;
 
   constructor(
     private readonly workerFactory: WorkerFactory | null,
-    private readonly getApp: () => WorkerHostApp,
     private readonly getTimeoutMs: () => number,
     private readonly getInitTimeoutMs: () => number,
     private readonly workerSource: string,
@@ -64,6 +64,11 @@ export class WorkerPool {
   async ensureAnyReady(): Promise<void> {
     if (this.destroyed) {
       throw this.getInitError() ?? new Error("Compressor worker stopped");
+    }
+    // Keep an idle vault free of worker and WASM allocations until first use.
+    if (!this.initializationRequested) {
+      this.initializationRequested = true;
+      this.startNextStaggeredSlotInit();
     }
     if (this.slots.some((slot) => slot.isReady())) {
       return;
@@ -161,7 +166,6 @@ export class WorkerPool {
   private createSlot() {
     return new WorkerSlot(
       this.workerFactory,
-      this.getApp,
       this.getTimeoutMs,
       this.getInitTimeoutMs,
       this.workerSource,
@@ -171,7 +175,9 @@ export class WorkerPool {
 
   private queueSlotInit(slot: WorkerSlot) {
     this.staggeredInitQueue.push(slot);
-    this.startNextStaggeredSlotInit();
+    if (this.initializationRequested) {
+      this.startNextStaggeredSlotInit();
+    }
   }
 
   private startNextStaggeredSlotInit() {

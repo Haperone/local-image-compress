@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF e AVIF vengono intenzionalmente ignorati in questa ver
 | Qualità JPEG | Qualità della compressione JPEG | 1-95 | `85` |
 | Radici consentite | Percorsi relativi in cui è consentita la compressione. Vuoto = intero vault | elenco di stringhe | vuoto |
 | Cartella di output | Cartella in cui vengono salvati i file compressi | stringa | `Compressed` |
+| Risparmia risorse | Comprimi un'immagine alla volta e limita le verifiche simultanee dei file. La qualità resta invariata. | booleano | `false` |
 | Comprimi automaticamente i nuovi file | Comprimi le nuove immagini quando vengono aggiunte | booleano | `false` |
 | Compressione in background | Comprimi in background durante l’inattività | booleano | `true` |
 | Soglia background | Numero di immagini non compresse richiesto per avviare automaticamente la compressione | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF e AVIF vengono intenzionalmente ignorati in questa ver
 1. I file compressi vengono salvati in `Compressed` mantenendo la struttura dei percorsi originali.
 2. La cache registra i file elaborati e le dimensioni originali per evitare compressioni ripetute e calcolare correttamente il risparmio.
 3. «Sposta i file compressi» riporta i file da `Compressed` alle posizioni originali se l’originale si trova in una radice consentita. Prima viene creato un backup.
+
+Prima di avviare un’elaborazione manuale in serie puoi vedere il risparmio stimato. Puoi sospendere, riprendere o annullare la coda. Nelle impostazioni trovi i motivi per cui alcuni file sono stati ignorati nell’ultima serie della sessione e il risparmio per cartella e formato.
+
+Prima di spostare i file manualmente, controlla quali verranno sostituiti e lo spazio necessario per il backup. Puoi verificare la cronologia senza modificarla e confrontare un backup con la cronologia attuale prima di confermare il ripristino.
 
 I file molto piccoli vengono normalmente ignorati (`<5KB` per PNG e `<10KB` per JPEG).
 
@@ -130,7 +135,10 @@ Ricarica il plugin. Se l’errore ricompare, includi nel rapporto la versione di
 In `Compressed` per impostazione predefinita. Per sostituire gli originali usa «Sposta i file compressi».
 
 **Come viene calcolato il risparmio?**
-Il calcolo è esatto quando la cache contiene le dimensioni originali e finali. Per PNG/JPEG non compressi vengono usate stime conservative con rapporti limitati; le dimensioni attuali dei file compressi vengono lette dal disco quando necessario.
+Il plugin confronta la dimensione originale con quella dell’immagine compressa. Se nelle voci più vecchie manca la dimensione originale, il simbolo `~` indica una stima. Le immagini saltate o non elaborate non contribuiscono al risparmio.
+
+**Come posso mantenere le impostazioni e la cronologia durante l’aggiornamento?**
+Lascia `data.json` e `tinyLocal-cache.json` nella cartella del plugin. Per un aggiornamento manuale sostituisci solo `main.js`, `manifest.json` e `styles.css`.
 
 ### Licenza
 GPL-3.0-or-later. Licenze e avvisi di terze parti: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

@@ -24,7 +24,8 @@ const requiredTokens = [
   "65-80", "85", "Compressed", "10-1000", "1-60", "1-365", "30", "50", "true", "false",
   "Vault/.local-image-compress/backups/cache/",
   "Vault/.local-image-compress/backups/originals/",
-  "obsidian-paste-image-rename", "app.plugins", "main.js", "GPL-3.0-or-later", "THIRD_PARTY_NOTICES.md"
+  "data.json", "tinyLocal-cache.json", "main.js", "manifest.json", "styles.css", "`~`",
+  "obsidian-paste-image-rename", "app.plugins", "GPL-3.0-or-later", "THIRD_PARTY_NOTICES.md"
 ];
 const settingsSource = fs.readFileSync(path.join(sourceRoot, "src-ts", "settings.ts"), "utf8");
 function readIntegerConstant(name) {
@@ -75,7 +76,12 @@ for (const filePath of allReadmes) {
   assert.strictEqual([...source.matchAll(/^- \[[^\]]+\]\(#[^)]+\)$/gm)].length, 11, `${relativePath} must contain the 11 canonical table-of-contents links`);
   assert.strictEqual([...source.matchAll(/^<details>$/gm)].length, 1, `${relativePath} must contain one collapsible details block`);
   assert.strictEqual([...source.matchAll(/^<summary>.+<\/summary>$/gm)].length, 1, `${relativePath} must contain one details summary`);
-  assert.strictEqual([...source.matchAll(/^\|.+\|$/gm)].length, 14, `${relativePath} must contain the complete 12-setting table`);
+  const rows = [...source.matchAll(/^\|.+\|$/gm)].map(match => match[0]);
+  assert.strictEqual(rows.length, 15, `${relativePath} must contain the complete 13-setting table`);
+  const lang = path.basename(filePath, ".md").split(".")[1] || "en";
+  const locale = JSON.parse(fs.readFileSync(path.join(sourceRoot, "src-ts", "locales", lang + ".json"), "utf8"));
+  assert(rows.some(row => row.startsWith("| " + locale["resource.name"] + " |") && row.endsWith("| `false` |")),
+    relativePath + " must describe the opt-in resource setting");
   for (const token of requiredTokens) {
     assert(source.includes(token), `${relativePath} is missing canonical token: ${token}`);
   }

@@ -59,6 +59,10 @@ assert.equal(linux.utils.normalizeVaultPath("\\\\?\\C:\\Vault\\A.png"), "C:/Vaul
 assert.equal(linux.utils.vaultPathsEqual("Images/A.png", "images/A.png"), false);
 assert.equal(windows.utils.vaultPathsEqual("Images/A.png", "images/A.png"), true);
 assert.equal(ios.utils.vaultPathsEqual("Images/A.png", "images/A.png"), true);
+assert.equal(windows.utils.relativeFilesystemPath("C:/Vault", "c:/vault/Images/A.png"), "Images/A.png");
+const outside = linux.utils.relativeFilesystemPath("/home/Vault", "/home/Other/A.png");
+assert.equal(outside, "../Other/A.png");
+assert.equal(linux.utils.isSafeVaultRelativePath(outside), false);
 
 for (const unsafePath of ["", " ", ".", "..", "Images/../secret", "/etc/passwd", "\\\\server\\share\\file", "C:\\Vault\\file", "\\\\?\\C:\\Vault\\file", "//server/share/file"]) {
   assert.equal(linux.utils.isSafeVaultRelativePath(unsafePath), false, unsafePath);
@@ -82,6 +86,7 @@ assert.equal(windows.utils.isPathInsideRoot("images/A.png", "Images"), true);
 assert.equal(linux.utils.isAllowedByRoots("Images/A.png", ["Allowed", "Images"]), true);
 assert.equal(linux.utils.isAllowedByRoots("Other/A.png", ["Allowed", "Images"]), false);
 assert.equal(linux.utils.isAllowedByRoots("Other/A.png", []), true);
+assert.equal(linux.utils.isAllowedByRoots("Other/A.png"), true);
 for (const absolutePath of ["/tmp/a.png", "\\\\server\\share\\a.png", "C:\\Vault\\a.png", "\\\\?\\C:\\Vault\\a.png", "//server/share/a.png"]) {
   assert.equal(linux.utils.isAbsoluteFilesystemPath(absolutePath), true, absolutePath);
 }
@@ -91,15 +96,18 @@ assert.equal(linux.utils.isAbsoluteFilesystemPath("\\relative-rooted"), true);
 const { settings } = linux;
 assert.equal(settings.getInternalWorkerPoolSize(), 2);
 assert.equal(settings.getInternalWorkerPoolSize(1), 1);
+assert.equal(settings.getInternalWorkerPoolSize(7), 3);
 assert.equal(settings.getInternalWorkerPoolSize("8"), 4);
 assert.equal(settings.getInternalWorkerPoolSize(99), 4);
 assert.equal(settings.getInternalWorkerPoolSize(-1), 2);
 assert.equal(settings.getInternalWorkerPoolSize(0), 2);
 assert.equal(settings.getPlatformWorkerPoolSize(true, 8), 1);
 assert.equal(settings.getPlatformWorkerPoolSize(false, 8), 4);
+assert.equal(settings.getPlatformWorkerPoolSize(false, 8, true), 1);
 assert.equal(settings.getMaxInputSizeMb(true), 25);
 assert.equal(settings.getMaxInputSizeMb(false), 100);
 assert.equal(settings.getMaxImagePixelsMillions(true), 50);
+assert.equal(settings.getMaxImagePixelsMillions(false), 100);
 assert.equal(settings.getCompressionMemoryBudgetBytes(true), 512 * 1024 * 1024);
 assert.equal(settings.getCompressionMemoryBudgetBytes(false), 1024 * 1024 * 1024);
 assert.equal(settings.getCompressionSettingsKeyForSnapshot(".PNG", settings.DEFAULT_SETTINGS), "png:65-80");
@@ -116,7 +124,7 @@ assert.equal(settings.getCompressionSettingsKeyForSnapshot("x.png", settings.DEF
 const normalized = settings.normalizeSettings({
   pngQuality: { min: 0, max: -2 },
   jpegQuality: "100",
-  allowedRoots: ["/Images//", 1, "", "Images", "Images"],
+  allowedRoots: ["/Images//", "", "Photos", "Images"],
   outputFolder: "../outside",
   autoCompressNewFiles: "true",
   autoBackgroundCompression: false,
@@ -131,7 +139,7 @@ const normalized = settings.normalizeSettings({
 });
 assert.deepEqual(normalized.pngQuality, { min: 1, max: 1 });
 assert.equal(normalized.jpegQuality, 95);
-assert.deepEqual(normalized.allowedRoots, ["Images", "Images", "Images"]);
+assert.deepEqual(normalized.allowedRoots, ["Images", "Photos"]);
 assert.equal(normalized.outputFolder, "Compressed");
 assert.equal(normalized.autoCompressNewFiles, false);
 assert.equal(normalized.autoBackgroundCompression, false);
@@ -154,7 +162,18 @@ const defaults = settings.normalizeSettings({
 });
 assert.deepEqual(defaults.pngQuality, settings.DEFAULT_SETTINGS.pngQuality);
 assert.equal(defaults.jpegQuality, settings.DEFAULT_SETTINGS.jpegQuality);
-assert.deepEqual(defaults.allowedRoots, []);
+assert.deepEqual(defaults.allowedRoots, ["Images"]);
+assert.equal(linux.utils.isAllowedByRoots("Other/A.png", defaults.allowedRoots), false);
+for (const allowedRoots of [1, {}, ["Images", 1], [null]]) {
+  assert.throws(() => settings.normalizeSettings({ allowedRoots }), /Invalid allowed folders/);
+}
+assert.deepEqual(settings.normalizeSettings({}).allowedRoots, []);
+assert.deepEqual(settings.normalizeSettings({ allowedRoots: null }).allowedRoots, []);
+assert.equal(settings.normalizeSettings({ jpegQuality: 82.9 }).jpegQuality, 82);
+assert.equal(settings.normalizeSettings({ resourceSaver: true }).resourceSaver, true);
+for (const resourceSaver of [false, "true", 1]) {
+  assert.equal("resourceSaver" in settings.normalizeSettings({ resourceSaver }), false);
+}
 assert.equal(defaults.outputFolder, "Images/Compressed");
 assert.equal(defaults.autoBackgroundThreshold, settings.DEFAULT_SETTINGS.autoBackgroundThreshold);
 assert.equal(defaults.inactivityThresholdMinutes, settings.DEFAULT_SETTINGS.inactivityThresholdMinutes);

@@ -1,10 +1,38 @@
-import { getBrokenCacheFilePath, getCacheBackupPath as buildCacheBackupPath, isBrokenCacheFileName, isCacheBackupFileName, isValidCacheBackupFileName } from "../cache-file-names";
+import { getBrokenCacheFilePath, getCacheBackupCreatedAt, getCacheBackupPath as buildCacheBackupPath, getCacheBackupTime, isValidBrokenCacheFileName, isCacheBackupFileName, isValidCacheBackupFileName } from "../cache-file-names";
 import { ConcurrencyLimiter } from "../concurrency-limiter";
 import { getErrorCode, getLogTag, normalizeVaultPath, randomHexSuffix, randomHexSuffixSync, relativeFilesystemPath, resolveVaultDotSegments, stripWindowsLongPathPrefix, vaultBasename } from "../utils";
 import type { BufferedOperationToken, FsStat } from "../platform/ports";
 import type { Cache } from "../cache";
+import type { CacheEntry } from "../types";
+
+export interface CacheRestorePreview {
+  readonly name: string;
+  readonly createdAt: number;
+  readonly backupRevision: string;
+  readonly currentRevision: string;
+  readonly currentEntries: number | null;
+  readonly backupEntries: number;
+  readonly currentTombstones: number;
+  readonly backupTombstones: number;
+  readonly added: number;
+  readonly changed: number;
+  readonly removed: number;
+}
 
 const CACHE_BACKUP_MAX_COUNT = 50;
+const CACHE_BACKUP_MIN_COUNT = 10;
+const CACHE_BACKUP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+// Compare normalized fields for display only. Commit checks still use the
+// original payload bytes, including key order and access timestamps.
+function sameHistoryEntry(left: CacheEntry, right: CacheEntry) {
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)] as (keyof CacheEntry)[]);
+  keys.delete("lastAccessMs");
+  for (const key of keys) {
+    if (left[key] !== right[key] && JSON.stringify(left[key]) !== JSON.stringify(right[key])) return false;
+  }
+  return true;
+}
 
 // Canonical separator-normalized dot-resolved form for identity comparison of
 // plugin-owned storage paths (replaces Node path.resolve equality checks).
@@ -18,6 +46,7 @@ function canonicalStoragePath(filePath: string): string {
 // so instance-level test mocks keep intercepting them.
 export class CacheBackupStore {
   retainedFilesStatBatchSize: number;
+  restoreInProgress = false;
 
   constructor(private readonly cache: Cache) {
     this.retainedFilesStatBatchSize = 1000;
@@ -34,7 +63,7 @@ export class CacheBackupStore {
     return buildCacheBackupPath(this.fsPort, this.cache.cacheBackupsDir, randomSuffix, now);
   }
   isCacheBackupFile(file: string) {
-    return isCacheBackupFileName(file);
+    return isCacheBackupFileName(file) && isValidCacheBackupFileName(file);
   }
   getCacheBackupCleanupDirs(backupDir: string) {
     return [
@@ -42,27 +71,32 @@ export class CacheBackupStore {
       this.fsPort.dirnamePath(this.cache.cacheFile)
     ];
   }
-  async createBackup() {
+  async createBackup(expectedText?: string) {
     try {
       if (!await this.fsPort.exists(this.cache.cacheFile)) {
-        return;
+        return false;
       }
       const randomSuffix = await randomHexSuffix();
       const { backupDir, backupFile } = this.getCacheBackupPath(randomSuffix);
       await this.fsPort.mkdir(backupDir);
       await this.fsPort.copyFile(this.cache.cacheFile, backupFile, { exclusive: true });
-      await this.cleanupOldBackups(backupDir);
+      if (expectedText !== undefined && await this.fsPort.readText(backupFile) !== expectedText) {
+        return false;
+      }
+      await this.cleanupOldBackups(backupDir, backupFile);
+      return true;
     } catch (error) {
       if (getErrorCode(error) !== "ENOENT") {
         console.warn(getLogTag(this.cache), "createBackup failed:", error);
       }
+      return false;
     }
   }
-  createBackupSync() {
+  createBackupSync(expectedText?: string) {
     try {
       const syncFs = this.cache.requireSyncFs();
       if (!syncFs.existsSync(this.cache.cacheFile)) {
-        return;
+        return false;
       }
       const randomSuffix = randomHexSuffixSync();
       const { backupDir, backupFile } = this.getCacheBackupPath(randomSuffix);
@@ -70,46 +104,36 @@ export class CacheBackupStore {
         syncFs.mkdirSync(backupDir);
       }
       syncFs.copyFileSync(this.cache.cacheFile, backupFile, { exclusive: true });
-      this.cleanupOldBackupsSync(backupDir);
+      if (expectedText !== undefined && syncFs.readTextSync(backupFile) !== expectedText) {
+        return false;
+      }
+      // Only async retention can conditionally remove a verified file.
+      return true;
     } catch (error) {
       console.warn(getLogTag(this.cache), "createBackup failed:", error);
+      return false;
     }
   }
-  async cleanupOldBackups(backupDir: string) {
+  async cleanupOldBackups(backupDir: string, protectedFile?: string) {
     await this.cleanupRetainedFiles(
       backupDir,
-      (file: string) => this.isCacheBackupFile(file)
+      (file: string) => this.isCacheBackupFile(file),
+      protectedFile
     );
     for (const cleanupDir of this.getCacheBackupCleanupDirs(backupDir)) {
       await this.cleanupOldBrokenCacheCopies(cleanupDir);
     }
   }
-  cleanupOldBackupsSync(backupDir: string) {
-    this.cleanupRetainedFilesSync(
-      backupDir,
-      (file: string) => this.isCacheBackupFile(file)
-    );
-    for (const cleanupDir of this.getCacheBackupCleanupDirs(backupDir)) {
-      this.cleanupOldBrokenCacheCopiesSync(cleanupDir);
-    }
+
+  async cleanupOldBrokenCacheCopies(brokenDir: string, protectedFile?: string) {
+    await this.cleanupRetainedFiles(brokenDir, isValidBrokenCacheFileName, protectedFile);
   }
-  async cleanupOldBrokenCacheCopies(brokenDir: string) {
-    await this.cleanupRetainedFiles(
-      brokenDir,
-      (file: string) => isBrokenCacheFileName(file)
-    );
-  }
-  cleanupOldBrokenCacheCopiesSync(brokenDir: string) {
-    this.cleanupRetainedFilesSync(
-      brokenDir,
-      (file: string) => isBrokenCacheFileName(file)
-    );
-  }
-  sortRetainedFiles<T extends { name: string; stat: FsStat }>(files: T[]) {
+
+  sortRetainedFiles<T extends { name: string; time: number }>(files: T[]) {
     return files.sort((left, right) => {
-      const mtimeDiff = right.stat.mtimeMs - left.stat.mtimeMs;
-      if (mtimeDiff !== 0) {
-        return mtimeDiff;
+      const timeDiff = right.time - left.time;
+      if (timeDiff !== 0) {
+        return timeDiff;
       }
       return right.name.localeCompare(left.name);
     });
@@ -117,11 +141,12 @@ export class CacheBackupStore {
 
   private statsMatch(left: FsStat, right: FsStat) {
     return left.isDirectory === right.isDirectory
+      && left.ctimeMs === right.ctimeMs
       && left.size === right.size
       && left.mtimeMs === right.mtimeMs;
   }
 
-  async cleanupRetainedFiles(directory: string, includeFile: (file: string) => boolean) {
+  async cleanupRetainedFiles(directory: string, includeFile: (file: string) => boolean, protectedFile?: string) {
     try {
       const entries = await this.fsPort.listEntries(directory).catch((error: unknown) => {
         if (getErrorCode(error) !== "ENOENT") {
@@ -129,28 +154,27 @@ export class CacheBackupStore {
         }
         return [];
       });
+      const retainedEntries = entries.filter((entry) => entry.isFile && !entry.isSymbolicLink && includeFile(entry.name));
+      if (retainedEntries.length <= CACHE_BACKUP_MIN_COUNT) {
+        return;
+      }
       const statLimiter = new ConcurrencyLimiter(8);
-      const stats: Array<{ name: string; path: string; stat: FsStat; sha256: string } | null> = [];
-      const retainedEntries = entries.filter((entry) => entry.isFile && includeFile(entry.name));
+      const stats: Array<{ name: string; path: string; stat: FsStat; time: number } | null> = [];
+      const cutoff = Date.now() - CACHE_BACKUP_MAX_AGE_MS;
       for (let index = 0; index < retainedEntries.length; index += this.retainedFilesStatBatchSize) {
         const batch = retainedEntries.slice(index, index + this.retainedFilesStatBatchSize);
         stats.push(...await Promise.all(batch.map((entry) => statLimiter.run(async () => {
             const entryPath = this.fsPort.joinPath(directory, entry.name);
             try {
               const entryStat = await this.fsPort.stat(entryPath);
-              if (!entryStat) {
-                return null;
-              }
-              const sha256 = await this.cache.ports.hash.fileSha256Hex(entryPath);
-              const verifiedStat = await this.fsPort.stat(entryPath);
-              if (!verifiedStat || !this.statsMatch(entryStat, verifiedStat)) {
+              if (!entryStat || entryStat.isDirectory) {
                 return null;
               }
               return {
                 name: entry.name,
                 path: entryPath,
-                stat: verifiedStat,
-                sha256
+                stat: entryStat,
+                time: entryPath === protectedFile ? Number.POSITIVE_INFINITY : getCacheBackupTime(entry.name, entryStat.mtimeMs)
               };
             } catch (error) {
               console.warn(getLogTag(this.cache), "cleanupRetainedFiles stat failed:", error);
@@ -162,22 +186,22 @@ export class CacheBackupStore {
         }
       }
       const files = this.sortRetainedFiles(stats
-        .filter((file): file is { name: string; path: string; stat: FsStat; sha256: string } => file !== null));
-      const minRetentionMs = 7 * 24 * 60 * 60 * 1000;
-      const now = Date.now();
+        .filter((file) => file !== null));
       const filesToDelete = files.filter((file, index) => {
         if (index >= CACHE_BACKUP_MAX_COUNT) {
           return true;
         }
-        if (index < 10) {
-          return false;
-        }
-        return now - file.stat.mtimeMs > minRetentionMs;
+        return index >= CACHE_BACKUP_MIN_COUNT && file.time < cutoff;
       });
       const unlinkLimiter = new ConcurrencyLimiter(8);
       await Promise.all(filesToDelete.map((file) => unlinkLimiter.run(async () => {
         try {
-          const result = await this.fsPort.removeFileIfUnchanged(file.path, file.sha256);
+          const sha256 = await this.cache.ports.hash.fileSha256Hex(file.path);
+          const verifiedStat = await this.fsPort.stat(file.path);
+          if (!verifiedStat || !this.statsMatch(file.stat, verifiedStat)) {
+            return;
+          }
+          const result = await this.fsPort.removeFileIfUnchanged(file.path, sha256);
           if (result.retainedConflictPath) {
             console.warn(getLogTag(this.cache), "cleanupRetainedFiles conflict retained:", result.retainedConflictPath);
           }
@@ -191,42 +215,7 @@ export class CacheBackupStore {
       console.warn(getLogTag(this.cache), "cleanupRetainedFiles failed:", error);
     }
   }
-  cleanupRetainedFilesSync(directory: string, includeFile: (file: string) => boolean) {
-    try {
-      const syncFs = this.cache.requireSyncFs();
-      if (!syncFs.existsSync(directory)) {
-        return;
-      }
-      const files: Array<{ name: string; path: string; stat: FsStat }> = [];
-      for (const entry of syncFs.listEntriesSync(directory)) {
-        if (!entry.isFile || !includeFile(entry.name)) {
-          continue;
-        }
-        const entryPath = this.fsPort.joinPath(directory, entry.name);
-        const entryStat = syncFs.statSync(entryPath);
-        if (entryStat) {
-          files.push({ name: entry.name, path: entryPath, stat: entryStat });
-        }
-      }
-      this.sortRetainedFiles(files);
-      const minRetentionMs = 7 * 24 * 60 * 60 * 1000;
-      const now = Date.now();
-      const filesToDelete = files.filter((file, index) => {
-        if (index >= CACHE_BACKUP_MAX_COUNT) {
-          return true;
-        }
-        if (index < 10) {
-          return false;
-        }
-        return now - file.stat.mtimeMs > minRetentionMs;
-      });
-      // The sync port cannot bind deletion to the stat-observed revision.
-      // The normal async retention pass safely removes these files later.
-      void filesToDelete;
-    } catch (error) {
-      console.warn(getLogTag(this.cache), "cleanupRetainedFiles failed:", error);
-    }
-  }
+
   isValidBackupFileName(fileName: string) {
     return isValidCacheBackupFileName(fileName);
   }
@@ -281,8 +270,8 @@ export class CacheBackupStore {
     await probe.copyViaHandle(backupFile, stagedFile, {
       afterOpen: async () => async () => undefined,
       afterStat: async (handleStat) => {
-        if (!handleStat.isFile) {
-          throw new Error(`Backup handle is not a regular file: ${vaultBasename(backupFile)}`);
+        if (!handleStat.isFile || lstatBeforeOpen.dev !== handleStat.dev || lstatBeforeOpen.ino !== handleStat.ino) {
+          throw new Error(`Backup changed before opening: ${vaultBasename(backupFile)}`);
         }
         const realBackup = await this.validateBackupPathForRestore(backupFile, backupDir);
         const lstatAfterValidation = await probe.lstatIdentity(backupFile);
@@ -313,16 +302,88 @@ export class CacheBackupStore {
     }, bufferedOperationToken);
   }
   private validateRestorePayload(payload: string, label: string) {
-    const parsed: unknown = JSON.parse(payload);
-    if (!this.cache.isPlainRecord(parsed) || !this.cache.isPlainRecord(parsed["entries"])) {
-      throw new Error(`${label} has an invalid cache structure`);
-    }
-    for (const entry of Object.values(parsed["entries"])) {
+    const parsed = this.cache.validateStoredCache(this.cache.parseCacheJson(payload), label);
+    for (const entry of Object.values(parsed.entries)) {
       if (!this.cache.isPlainRecord(entry)) {
         throw new Error(`${label} contains an invalid cache entry`);
       }
     }
+    return parsed;
   }
+
+  private async readPreviewFile(file: string, label: string) {
+    const probe = this.fsPort.restoreProbe;
+    if (!probe && !this.fsPort.processTextAtomically) {
+      throw new Error("Cache restore is unavailable");
+    }
+    const before = await probe?.lstatIdentity(file);
+    if (before && (!before.isFile || before.isSymbolicLink)) throw new Error("Invalid preview file");
+    if (probe && file !== this.cache.cacheFile) {
+      await this.validateBackupPathForRestore(file, this.cache.cacheBackupsDir);
+    }
+    const payload = await this.readBoundedRestoreText(file, label);
+    if (probe && before) {
+      const after = await probe.lstatIdentity(file);
+      if (!after.isFile || after.isSymbolicLink || before.dev !== after.dev || before.ino !== after.ino) {
+        throw new Error("Cache preview source changed");
+      }
+    }
+    return payload;
+  }
+
+  async readCurrentForInspection() {
+    return await this.readPreviewFile(this.cache.cacheFile, "Current cache");
+  }
+
+  async previewRestore(name: string): Promise<CacheRestorePreview> {
+    if (!this.isValidBackupFileName(name)) throw new Error("Invalid backup filename");
+    const dir = this.cache.cacheBackupsDir;
+    const file = this.fsPort.joinPath(dir, name);
+    this.validateBackupStoragePathForRestore(file, dir);
+    const stat = await this.fsPort.stat(file);
+    if (!stat || stat.isDirectory) throw new Error("Missing backup");
+    const backupText = await this.readPreviewFile(file, "Selected cache backup");
+    const backup = this.cache.normalizeCacheData(this.validateRestorePayload(backupText, "Selected cache backup")).data;
+    const currentText = await this.readCurrentForInspection();
+    let current = null;
+    try {
+      current = this.cache.normalizeCacheData(this.validateRestorePayload(currentText, "Current cache")).data;
+    } catch (error) {
+      // Allow recovery of the exact corrupt file previously quarantined at startup,
+      // never reinterpret a new or unsupported disk version as an empty history.
+      if (!this.cache.brokenCacheBackupPath ||
+        await this.readPreviewFile(this.cache.brokenCacheBackupPath, "Recovery copy") !== currentText) throw error;
+    }
+    let added = 0, removed = 0, changed = 0;
+    if (current) {
+      for (const [key, entry] of Object.entries(backup.entries)) {
+        const previous = current.entries[key];
+        if (!previous) added++;
+        else if (!sameHistoryEntry(previous, entry)) changed++;
+      }
+      for (const key of Object.keys(current.entries)) {
+        if (!backup.entries[key]) removed++;
+      }
+    }
+    return {
+      name, createdAt: getCacheBackupCreatedAt(name) ?? stat.mtimeMs,
+      backupRevision: this.cache.ports.hash.sha256Hex(backupText),
+      currentRevision: this.cache.ports.hash.sha256Hex(currentText),
+      currentEntries: current ? Object.keys(current.entries).length : null,
+      backupEntries: Object.keys(backup.entries).length,
+      currentTombstones: Object.keys(current?.tombstones ?? {}).length,
+      backupTombstones: Object.keys(backup.tombstones ?? {}).length,
+      added, changed, removed
+    };
+  }
+
+  private checkConfirmedRevision(payload: string, expected: string | undefined) {
+    if (this.cache.isUnloadingProvider?.() || !this.cache.acceptingWrites ||
+        (expected !== undefined && this.cache.getCacheRevision(payload) !== expected)) {
+      throw new Error("Cache or backup changed since preview");
+    }
+  }
+
   private async copyCurrentCacheToSafetyBackup(backupFile: string, bufferedOperationToken?: BufferedOperationToken) {
     const probe = this.fsPort.restoreProbe;
     if (!probe) {
@@ -374,6 +435,12 @@ export class CacheBackupStore {
         }
       }
       throw error;
+    }
+  }
+  private async reloadCacheOrThrow(message: string) {
+    await this.cache.loadCache();
+    if (this.cache.lastLoadError !== null) {
+      throw new Error(message, { cause: this.cache.lastLoadError });
     }
   }
   private async rollbackMobileRestore(
@@ -428,20 +495,14 @@ export class CacheBackupStore {
       if (restoreReadback !== restoredPayload) {
         throw new Error("Cache restore readback does not match the selected backup");
       }
-      await this.cache.loadCache();
-      if (this.cache.lastLoadError !== null) {
-        throw new Error("Restored cache failed to load");
-      }
+      await this.reloadCacheOrThrow("Restored cache failed to load");
     } catch (error) {
       if (restoreApplied) {
         try {
           await this.rollbackMobileRestore(processTextAtomically, restoredPayload, safetyPayload);
-          await this.cache.loadCache();
-          if (this.cache.lastLoadError !== null) {
-            throw new Error("Cache rollback payload failed to load");
-          }
+          await this.reloadCacheOrThrow("Cache rollback payload failed to load");
         } catch (rollbackError) {
-          throw new Error(`Cache restore failed and rollback could not be verified: ${String(error)}; ${String(rollbackError)}`);
+          throw new Error(`Cache restore failed and rollback could not be verified: ${String(error)}; ${String(rollbackError)}`, { cause: rollbackError });
         }
       }
       throw error;
@@ -503,22 +564,20 @@ export class CacheBackupStore {
       } finally {
         await this.cache.releaseCacheWriteLock(lock);
       }
-      await this.cache.loadCache();
-      if (this.cache.lastLoadError !== null) {
-        throw new Error("Cache rollback payload failed to load");
-      }
+      await this.reloadCacheOrThrow("Cache rollback payload failed to load");
     } finally {
       if (await this.fsPort.exists(rollbackStage)) {
         await this.cleanupOwnedRestoreStage(rollbackStage, rollbackStageSha256);
       }
     }
   }
-  private async restoreDesktopBackup(backupFile: string, backupDir: string) {
+  private async restoreDesktopBackup(backupFile: string, backupDir: string, preview?: CacheRestorePreview) {
     const staged = await this.createDesktopRestoreStage(backupFile, backupDir);
     let stageConsumed = false;
     let safetyBackup: Awaited<ReturnType<CacheBackupStore["createVerifiedRestoreSafetyBackup"]>> | null = null;
     let restoreApplied = false;
     try {
+      this.checkConfirmedRevision(staged.payload, preview?.backupRevision);
       const lock = await this.cache.acquireCacheWriteLock();
       if (!lock) {
         throw new Error("Could not acquire cache write lock for restore");
@@ -529,6 +588,7 @@ export class CacheBackupStore {
           throw new Error("Current cache is not a regular file; refusing restore");
         }
         safetyBackup = await this.createVerifiedRestoreSafetyBackup();
+        this.checkConfirmedRevision(safetyBackup.payload, preview?.currentRevision);
         await this.fsPort.replaceFile(staged.stagedFile, this.cache.cacheFile, {
           expectedTargetSha256: safetyBackup.sha256,
           expectedStagedSha256: staged.stagedSha256
@@ -543,16 +603,13 @@ export class CacheBackupStore {
       } finally {
         await this.cache.releaseCacheWriteLock(lock);
       }
-      await this.cache.loadCache();
-      if (this.cache.lastLoadError !== null) {
-        throw new Error("Restored cache failed to load");
-      }
+      await this.reloadCacheOrThrow("Restored cache failed to load");
     } catch (error) {
       if (restoreApplied && safetyBackup) {
         try {
           await this.rollbackDesktopRestore(staged.stagedSha256, safetyBackup);
         } catch (rollbackError) {
-          throw new Error(`Cache restore failed and rollback could not be verified: ${String(error)}; ${String(rollbackError)}`);
+          throw new Error(`Cache restore failed and rollback could not be verified: ${String(error)}; ${String(rollbackError)}`, { cause: rollbackError });
         }
       }
       throw error;
@@ -560,13 +617,15 @@ export class CacheBackupStore {
       if (!stageConsumed && await this.fsPort.exists(staged.stagedFile)) {
         await this.cleanupOwnedRestoreStage(staged.stagedFile, staged.stagedSha256);
       }
-      if (safetyBackup) {
-        await this.cleanupOldBackups(safetyBackup.backupDir);
+      if (safetyBackup && restoreApplied) {
+        await this.cleanupOldBackups(safetyBackup.backupDir, safetyBackup.backupFile);
       }
     }
   }
-  async restoreFromBackup(backupFileName: string | null = null) {
+  async restoreFromBackup(backupFileName: string | null = null, preview?: CacheRestorePreview) {
+    let owned = false;
     try {
+      if ((preview && preview.name !== backupFileName) || !this.cache.isAcceptingWrites()) return false;
       const backupDir = this.cache.cacheBackupsDir;
       let backupFile: string;
       if (backupFileName) {
@@ -577,9 +636,9 @@ export class CacheBackupStore {
         backupFile = this.fsPort.joinPath(backupDir, backupFileName);
       } else {
         const backupEntries = await this.fsPort.listEntries(backupDir);
-        const files = (await Promise.all(
+        const files = this.sortRetainedFiles(await Promise.all(
           backupEntries
-            .filter((entry) => entry.isFile && this.isValidBackupFileName(entry.name))
+            .filter((entry) => entry.isFile && !entry.isSymbolicLink && this.isValidBackupFileName(entry.name))
             .map(async (entry) => {
               const entryPath = this.fsPort.joinPath(backupDir, entry.name);
               const entryStat = await this.fsPort.stat(entryPath);
@@ -589,10 +648,10 @@ export class CacheBackupStore {
               return {
                 name: entry.name,
                 path: entryPath,
-                stat: entryStat
+                time: getCacheBackupTime(entry.name, entryStat.mtimeMs)
               };
             })
-        )).sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
+        ));
         if (files.length === 0) {
           return false;
         }
@@ -612,34 +671,43 @@ export class CacheBackupStore {
           throw new Error("Current cache is not a regular file; refusing restore");
         }
       }
-      await this.cache.flushPendingCacheSave();
+      if (!await this.cache.flushPendingCacheSave() || !this.cache.isAcceptingWrites()
+        || this.cache.saveCachePromise || this.cache.activeWritePromise || this.cache.isBusyProvider?.()) {
+        return false;
+      }
+      this.restoreInProgress = owned = true;
       if (processTextAtomically) {
         this.validateBackupStoragePathForRestore(backupFile, backupDir);
         const restoredPayload = await this.readBoundedRestoreText(backupFile, "Selected cache backup");
         this.validateRestorePayload(restoredPayload, "Selected cache backup");
+        this.checkConfirmedRevision(restoredPayload, preview?.backupRevision);
         const safetyBackup = await this.createVerifiedRestoreSafetyBackup();
+        this.checkConfirmedRevision(safetyBackup.payload, preview?.currentRevision);
         await this.restoreMobileBackup(processTextAtomically, restoredPayload, safetyBackup.payload);
-        await this.cleanupOldBackups(safetyBackup.backupDir);
+        await this.cleanupOldBackups(safetyBackup.backupDir, safetyBackup.backupFile);
       } else {
-        await this.restoreDesktopBackup(backupFile, backupDir);
+        await this.restoreDesktopBackup(backupFile, backupDir, preview);
       }
       return true;
     } catch (error) {
       console.error(getLogTag(this.cache), "Backup restore error:", error);
       return false;
+    } finally {
+      if (owned) this.restoreInProgress = false;
     }
   }
   async getAvailableBackups() {
     try {
       const backupDir = this.cache.cacheBackupsDir;
-      const backups = await this.fsPort.listNames(backupDir).catch((error: unknown) => {
+      const backups = await this.fsPort.listEntries(backupDir).catch((error: unknown) => {
         if (getErrorCode(error) !== "ENOENT") {
           console.warn(getLogTag(this.cache), "getAvailableBackups readdir failed:", error);
         }
-        return [] as string[];
+        return [];
       });
       return backups
-        .filter((file) => isCacheBackupFileName(file))
+        .filter((entry) => entry.isFile && !entry.isSymbolicLink && this.isValidBackupFileName(entry.name))
+        .map((entry) => entry.name)
         .sort()
         .reverse();
     } catch (error) {

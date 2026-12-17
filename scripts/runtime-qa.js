@@ -132,7 +132,9 @@
   const pluginReadyDeadline = Date.now() + 90_000;
   while (Date.now() < pluginReadyDeadline) {
     const candidate = app?.plugins?.plugins?.[pluginId];
-    if (candidate?.isInitialized === true && candidate?.cache?.cacheData && candidate?.compressor && candidate?.imageIndex && typeof candidate.getPlatformPorts === "function") {
+    if (candidate?.isInitialized === true && candidate.cache?.cacheData && candidate.compressor
+      && candidate.imageIndex?.isReady() && !candidate.indexRefreshTimers?.has("startup-maintenance")
+      && !candidate.isAutoMoveRunning && typeof candidate.getPlatformPorts === "function") {
       p = candidate;
       break;
     }
@@ -149,7 +151,7 @@
   const sha256Abs = (targetAbs) => crypto.createHash("sha256").update(fs.readFileSync(targetAbs)).digest("hex");
   assert(typeof ownershipModulePath === "string" && ownershipModulePath, "Runtime QA ownership module path is unavailable");
   delete require.cache[require.resolve(ownershipModulePath)];
-  const { RuntimeQaOwnershipLedger } = require(ownershipModulePath);
+  const { RuntimeQaOwnershipLedger, createIsolatedRuntimeCache } = require(ownershipModulePath);
   const pluginInstallAbsolute = absolute(p.getPluginDirectory());
   ownership = new RuntimeQaOwnershipLedger({ vaultRoot: vaultBase, pluginInstallDir: pluginInstallAbsolute, sessionId: qaSessionId });
   ownership.initialize();
@@ -170,7 +172,7 @@
     if (!targetStat) return;
     assert(!targetStat.isSymbolicLink(), "Refusing to remove a symbolic link from runtime QA", { targetAbs });
     if (targetStat.isDirectory()) {
-      await fs.promises.rmdir(resolvedTarget);
+      await p.getPlatformPorts().fs.removeDir(normalizeVaultPath(relative), { recursive: false, force: false });
     } else {
       await fs.promises.unlink(resolvedTarget);
     }
@@ -212,8 +214,24 @@
     return normalizeVaultPath(vaultRel).replace(/^\/+|\/+$/g, "");
   }
 
+  assert(await p.waitForCompressionIdle(), "Runtime QA requires an idle compression queue");
   const originalSettings = clone(p.settings);
-  const originalCacheData = clone(p.cache.cacheData);
+  const originalCache = p.cache;
+  const originalReport = p.batchCompressionService.lastReport;
+  const qaBackupStorageRoot = joinVault(qaStateRoot, "storage");
+  const isolatedCache = await createIsolatedRuntimeCache(
+    originalCache,
+    joinVault(qaStateRoot, "cache", "tinyLocal-cache.json"),
+    joinVault(qaBackupStorageRoot, "backups", "cache")
+  );
+  const originalCacheFileAbsolute = absolute(originalCache.cacheFile);
+  const readProductCache = async () => await fs.promises.readFile(originalCacheFileAbsolute).catch((error) => {
+    if (error?.code === "ENOENT") return null;
+    throw error;
+  });
+  const originalCacheFileBytes = await readProductCache();
+  assert(typeof p.getBackupStoragePaths === "function", "Runtime QA requires an isolated backup directory");
+  ownership.recordDirectorySync(path.dirname(absolute(isolatedCache.cacheFile)));
   const originalOpenPath = electron.shell.openPath;
   const originalTrashItem = electron.shell.trashItem;
   const adapter = app.vault.adapter;
@@ -243,14 +261,6 @@
   }
   const originalGetBackupStoragePaths = p.getBackupStoragePaths;
   if (typeof originalGetBackupStoragePaths === "function") {
-    const qaBackupStorageRoot = joinVault(qaStateRoot, "storage");
-    const originalCacheFile = p.cache.cacheFile;
-    const originalCacheBackupsDir = p.cache.cacheBackupsDir;
-    const originalCacheFileAbsolute = absolute(originalCacheFile);
-    const originalCacheFileBytes = await fs.promises.readFile(originalCacheFileAbsolute).catch((error) => {
-      if (error?.code === "ENOENT") return null;
-      throw error;
-    });
     p.getBackupStoragePaths = () => {
       const originalPaths = originalGetBackupStoragePaths.call(p);
       return {
@@ -261,10 +271,8 @@
         originalFilesBackups: joinVault(qaBackupStorageRoot, "backups", "originals")
       };
     };
-    p.cache.cancelPendingSave();
-    p.cache.cacheFile = joinVault(qaStateRoot, "cache", "tinyLocal-cache.json");
-    p.cache.cacheBackupsDir = joinVault(qaBackupStorageRoot, "backups", "cache");
-    ownership.recordDirectorySync(path.dirname(absolute(p.cache.cacheFile)));
+    p.cache = isolatedCache;
+    p.batchCompressionService.lastReport = null;
     const isQaOwnedRecoveryJournal = async (vaultRel) => {
       const normalized = normalizeVaultPath(vaultRel);
       if (!normalized.startsWith(".local-image-compress/recovery/")) return false;
@@ -305,8 +313,8 @@
       await removeQaOwnedTrashTarget(relative, "trashItem");
     };
     restoreStack.push(async () => {
-      p.cache.cacheFile = originalCacheFile;
-      p.cache.cacheBackupsDir = originalCacheBackupsDir;
+      p.cache = originalCache;
+      if (!p.isUnloading) p.batchCompressionService.lastReport = originalReport;
       p.getBackupStoragePaths = originalGetBackupStoragePaths;
       if (hadOwnTrashLocal) {
         adapter.trashLocal = originalTrashLocal;
@@ -316,16 +324,15 @@
       electron.shell.trashItem = originalTrashItem;
     });
     restoreStack.push(async () => {
-      const currentCacheFileBytes = await fs.promises.readFile(originalCacheFileAbsolute).catch((error) => {
-        if (error?.code === "ENOENT") return null;
-        throw error;
+      await check("cache: product data stays byte-identical throughout QA", async () => {
+        const currentCacheFileBytes = await readProductCache();
+        assert(
+          originalCacheFileBytes === null
+            ? currentCacheFileBytes === null
+            : currentCacheFileBytes !== null && Buffer.compare(originalCacheFileBytes, currentCacheFileBytes) === 0,
+          "Runtime QA changed the product cache while the isolated cache was active"
+        );
       });
-      assert(
-        originalCacheFileBytes === null
-          ? currentCacheFileBytes === null
-          : currentCacheFileBytes !== null && Buffer.compare(originalCacheFileBytes, currentCacheFileBytes) === 0,
-        "Runtime QA changed the product cache while the isolated cache was active"
-      );
     });
   }
   restoreStack.push(async () => {
@@ -341,9 +348,6 @@
     electron.shell.openPath = originalOpenPath;
     p.settings = clone(originalSettings);
     await p.saveSettings();
-    p.cache.cacheData = clone(originalCacheData);
-    await p.rebuildImageIndex?.("runtime-qa-restore");
-    await p.statusBarController?.update?.();
   });
   cleanupStack.push(async () => {
     assert(await p.cache.flushPendingCacheSave(), "Runtime QA isolated cache did not settle before cleanup");
@@ -499,8 +503,8 @@
 
   const captureMoveBackupProofs = async (action) => {
     const originalCreateBackupBeforeMove = p.moveService.createBackupBeforeMove;
-    p.moveService.createBackupBeforeMove = async function(compressedFiles) {
-      const result = await originalCreateBackupBeforeMove.call(this, compressedFiles);
+    p.moveService.createBackupBeforeMove = async function(compressedFiles, prepared) {
+      const result = await originalCreateBackupBeforeMove.call(this, compressedFiles, prepared);
       for (const file of result.files) {
         const originalBackupPath = normalizeVaultPath(file.originalBackupPath);
         const originalsMarker = "/originals/";
@@ -619,6 +623,16 @@
       .filter(({ entry }) => entry?.state === state)
       .sort((left, right) => Number(right.entry?.timestamp || 0) - Number(left.entry?.timestamp || 0));
     return matchingEntries[0] || null;
+  }
+
+  async function waitForReview(timeoutMs = 5000) {
+    const end = Date.now() + timeoutMs;
+    while (Date.now() < end) {
+      const review = [...p.managedModals].find(modal => modal.contentEl?.classList.contains("tiny-local-review"));
+      if (review?.contentEl?.isConnected) return review.contentEl;
+      await sleep(50);
+    }
+    throw new Error("Review dialog did not open");
   }
 
   async function waitForStatusMenu(timeoutMs = 5000) {
@@ -794,13 +808,42 @@
     await sleep(200);
   }
 
+  async function confirmQaReview(action) {
+    const content = await waitForReview(30000);
+    await assertQaRuntimeScope(`before confirming ${action}`);
+    assert(content.getAttribute("data-lic-action") === action, "Unexpected review action");
+    const button = content.querySelector(".tiny-local-review-confirm");
+    assert(button && !button.disabled, "Review blocks the scoped operation");
+    clickElement(button);
+  }
+
   async function runCommand(commandId, timeoutMs = 90000) {
     await assertQaRuntimeScope(`before command ${commandId}`);
+    const previousModals = new Set(p.managedModals);
+    const previousReport = p.batchCompressionService.lastReport;
+    const move = commandId === "move-compressed-to-files";
     const result = app.commands.executeCommandById(`${pluginId}:${commandId}`);
+    await confirmQaReview(move ? "move" : "compress");
     if (result && typeof result.then === "function") {
       await result;
     }
-    await waitForCompressionIdle(timeoutMs);
+    // Obsidian may return a boolean before the confirmation continuation runs.
+    // Idle at that point would be the state *before* compression.
+    if (!move) {
+      const deadline = Date.now() + timeoutMs;
+      while (p.batchCompressionService.lastReport === previousReport && Date.now() < deadline) {
+        await sleep(50);
+      }
+      assert(p.batchCompressionService.lastReport !== previousReport, "Command did not finish its batch", { commandId });
+    }
+    assert(await waitForCompressionIdle(timeoutMs), "Command failed to return to idle", { commandId });
+    // A completed batch can offer its report for eight seconds. Leave the next
+    // keyboard scenario free of this command's focus trap.
+    for (const modal of [...p.managedModals]) {
+      if (!previousModals.has(modal) && modal.contentEl?.querySelector(".tiny-local-progress-cancel")) {
+        modal.close();
+      }
+    }
   }
 
   async function setupIsolatedState() {
@@ -873,6 +916,10 @@
     });
 
     await check("runtime: codec readiness and settings application", async () => {
+      const readyAtStart = p.compressor.checkBinaries();
+      const startedAt = performance.now();
+      await p.compressor.ensureWasmReady();
+      const readyAfterMs = Math.round(performance.now() - startedAt);
       const binaries = p.compressor.checkBinaries();
       assert(binaries.pngquant === true, "pngquant WASM is not ready", binaries);
       assert(binaries.mozjpeg === true, "mozjpeg WASM is not ready", binaries);
@@ -885,7 +932,7 @@
       assert(p.compressor.maxInputBytes === 100 * 1024 * 1024, "Internal input size limit not applied");
       assert(p.compressor.maxImagePixels === 100 * 1000000, "Internal image pixel limit not applied");
       assert(p.backgroundCompressionService.AUTO_BACKGROUND_THRESHOLD === p.settings.autoBackgroundThreshold, "Background threshold not applied");
-      return { binaries, pngVersion, jpegVersion };
+      return { readyAtStart, readyAfterMs, binaries, pngVersion, jpegVersion };
     });
 
     await check("settings: DOM surface has every expected control family", async () => {
@@ -917,7 +964,8 @@
         "autoMoveCompressedThreshold",
         "inactivityThresholdMinutes",
         "jpegQuality",
-        "outputFolder"
+        "outputFolder",
+        "resourceSaver"
       ].sort();
       assert(
         JSON.stringify(declarativeControlKeys) === JSON.stringify(expectedDeclarativeControlKeys),
@@ -934,20 +982,21 @@
       assert(buttons.length >= 8, "Settings buttons count is too low", { count: buttons.length, texts: buttons.map((button) => button.textContent.trim()) });
       assert(textInputs.length >= 2, "Expected PNG and output-folder text inputs", { count: textInputs.length });
       assert(rangeInputs.length >= 5, "Expected all remaining settings sliders", { count: rangeInputs.length });
-      assert(toggles.length >= 4, "Expected all settings toggles", { count: toggles.length });
+      assert(toggles.length >= 5, "Expected all settings toggles", { count: toggles.length });
       assert(dropdowns.length >= 0, "Dropdown query failed");
       const supportLinks = Array.from(root.querySelectorAll(".tiny-local-support-link"));
       assert(
-        JSON.stringify(supportLinks.map((link) => link.getAttribute("href")).sort())
-          === JSON.stringify(["https://buymeacoffee.com/haperone", "https://t.me/sup_plug_lic_bot"]),
+        JSON.stringify(supportLinks.map((link) => link.getAttribute("href")))
+          === JSON.stringify(["https://buymeacoffee.com/haperone", "https://ko-fi.com/haperone", "https://t.me/sup_plug_lic_bot"]),
         "Donation or support link is missing from settings"
       );
       for (const link of supportLinks) {
         assert(link.getAttribute("target") === "_blank" && link.rel.includes("noopener"), "Support link opens without isolation", link.href);
         assert(link.textContent.trim(), "Support link has no label", link.href);
       }
-      assert(JSON.stringify(supportLinks.map((link) => link.textContent.trim())) === JSON.stringify(["Buy me a coffee", "Support"]), "Support button labels changed");
-      assert(!!supportLinks[1].querySelector("svg.lucide-send"), "Telegram support button has no paper-plane icon");
+      assert(JSON.stringify(supportLinks.map((link) => link.textContent.trim())) === JSON.stringify(["Buy me a coffee", "Ko-fi", "Support"]), "Support button labels changed");
+      assert(!!supportLinks[1].querySelector("svg.lucide-heart"), "Ko-fi button has no heart icon");
+      assert(!!supportLinks[2].querySelector("svg.lucide-send"), "Telegram support button has no paper-plane icon");
       const supportRow = root.querySelector(".tiny-local-support-links");
       const firstHeading = root.querySelector(".setting-item-heading");
       assert(!!supportRow && !!firstHeading && !!(supportRow.compareDocumentPosition(firstHeading) & 4), "Support buttons are not above the settings headings");
@@ -962,15 +1011,16 @@
       assert(supportRow.ownerDocument.defaultView.getComputedStyle(savingsSetting).borderTopWidth === "0px", "Divider remains between support buttons and savings statistics");
       const rowBounds = supportSetting.getBoundingClientRect();
       const buttonsBounds = supportLinks.map((link) => link.getBoundingClientRect());
-      const buttonsCenter = (buttonsBounds[0].left + buttonsBounds[1].right) / 2;
+      const buttonsCenter = (buttonsBounds[0].left + buttonsBounds[2].right) / 2;
       const rowCenter = (rowBounds.left + rowBounds.right) / 2;
       assert(Math.abs(buttonsCenter - rowCenter) <= 2, "Support buttons are not centered across the settings panel");
-      assert(Math.abs(buttonsBounds[0].width - buttonsBounds[1].width) <= 1, "Support buttons have different widths");
-      assert(buttonsBounds[0].height <= 40, "Support buttons are too tall");
+      assert(buttonsBounds.every((bounds) => Math.abs(bounds.width - buttonsBounds[0].width) <= 1), "Support buttons have different widths");
+      assert(buttonsBounds.every((bounds) => bounds.height <= 40), "Support buttons are too tall");
       assert(savingsHost.getBoundingClientRect().top >= supportRow.getBoundingClientRect().bottom - 1, "Savings card is beside the support buttons");
       const supportStyles = supportRow.ownerDocument.defaultView.getComputedStyle(supportRow);
       assert(supportStyles.justifyContent === "center", "Support buttons are not centered");
-      assert(supportRow.ownerDocument.defaultView.getComputedStyle(supportLinks[1]).backgroundColor === "rgb(0, 125, 184)", "Telegram button is not blue");
+      assert(supportRow.ownerDocument.defaultView.getComputedStyle(supportLinks[1]).backgroundColor === "rgb(114, 164, 242)", "Ko-fi button is not blue");
+      assert(supportRow.ownerDocument.defaultView.getComputedStyle(supportLinks[2]).backgroundColor === "rgb(0, 125, 184)", "Telegram button is not blue");
       const savingsTarget = root.querySelector(".tiny-local-savings-tooltip-target");
       if (savingsTarget) {
         const settingsDocument = root.doc || root.ownerDocument;
@@ -1037,6 +1087,7 @@
         dark: themeBody.classList.contains("theme-dark")
       };
       const originallyMobile = mainDocument.body.classList.contains("is-mobile");
+      const originallySettingsMobile = themeBody.classList.contains("is-mobile");
       let mobileTouchProbe = null;
       const sample = root.querySelector(".tiny-local-savings-indicator") || (root.matches(".tiny-local-settings") ? root : null);
       assert(!!sample, "No plugin UI sample available for theme verification");
@@ -1115,6 +1166,17 @@
         const mobileTouchMinHeight = Number.parseFloat(mainWindow.getComputedStyle(mobileTouchItem).minHeight);
         assert(mobileTouchMinHeight >= 44, "Mobile status menu touch target is below 44px", { mobileTouchMinHeight });
 
+        themeBody.classList.add("is-mobile");
+        const supportSetting = root.querySelector(".tiny-local-support-setting");
+        const supportLinks = Array.from(root.querySelectorAll(".tiny-local-support-link"));
+        assert(!!supportSetting && supportLinks.length === 3, "Mobile support links are missing");
+        const supportBounds = supportLinks.map((link) => link.getBoundingClientRect());
+        const supportStyle = settingsWindow.getComputedStyle(supportSetting);
+        assert(supportStyle.backgroundColor === "rgba(0, 0, 0, 0)", "Mobile support links still have a settings card");
+        assert(supportBounds[0].bottom < supportBounds[1].top && supportBounds[1].bottom < supportBounds[2].top, "Mobile support links are not in one column");
+        assert(supportBounds.every((bounds) => Math.abs(bounds.width - supportBounds[0].width) <= 1), "Mobile support links have different widths");
+        assert(supportBounds.every((bounds) => bounds.height >= 44), "Mobile support touch target is below 44px");
+
         return { light, dark, reducedMotion: true, highContrast: true, popoutOwned: true, popoutTimerOwned: true, mobileTouchMinHeight };
       } finally {
         themeBody.classList.remove("theme-light", "theme-dark");
@@ -1122,6 +1184,7 @@
         if (originalThemeClasses.dark) themeBody.classList.add("theme-dark");
         mobileTouchProbe?.remove?.();
         if (!originallyMobile) mainDocument.body.classList.remove("is-mobile");
+        if (!originallySettingsMobile) themeBody.classList.remove("is-mobile");
         p.settingsTab.cleanupSavingsTooltips();
         popoutLeaf?.detach?.();
       }
@@ -1172,7 +1235,7 @@
       try {
         const root = await openSettings();
         const freshToggles = Array.from(root.querySelectorAll(".checkbox-container"));
-        assert(freshToggles.length >= 4, "Settings toggles missing", { count: freshToggles.length });
+        assert(freshToggles.length >= 5, "Settings toggles missing", { count: freshToggles.length });
         await setToggle(freshToggles[0], true);
         assert(p.settings.autoCompressNewFiles === true, "autoCompressNewFiles toggle did not update");
         await setToggle(freshToggles[1], true);
@@ -1181,9 +1244,14 @@
         assert(p.settings.autoBackupsRetentionEnabled === true, "retention toggle did not update");
         await setToggle(freshToggles[3], true);
         assert(p.settings.autoMoveCompressedEnabled === true, "auto-move toggle did not update");
+        const normalLimit = p.compressionLimiter.getLimit();
+        await setToggle(freshToggles[4], true);
+        assert(p.settings.resourceSaver === true && p.compressionLimiter.getLimit() === 1 && p.compressor.activeWorkerCount === 1, "Resource saver did not serialize compression");
+        await setToggle(freshToggles[4], false);
+        assert(!("resourceSaver" in p.settings) && p.compressionLimiter.getLimit() === normalLimit, "Resource saver left stale settings or worker limits");
         await sleep(650);
         return {
-          togglesTested: 4
+          togglesTested: 5
         };
       } finally {
         await restoreQaDefaults();
@@ -1218,16 +1286,19 @@
     await check("settings: cache restore dropdown is populated and dispatches restore", async () => {
       const markerMtime = Date.now();
       const markerKey = p.cache.buildCacheKey(`${qaRoot}/restore-marker.jpg`, "restore-marker", markerMtime);
-      p.cache.cacheData.entries[markerKey] = {
-        path: `${qaRoot}/restore-marker.jpg`,
-        md5: "restore-marker",
-        mtime: markerMtime,
-        timestamp: markerMtime,
-        lastAccessMs: markerMtime,
-        state: "processed",
-        originalSize: 123,
-        sourceMtime: markerMtime,
-        sourceSize: 123
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [markerKey]: {
+          path: `${qaRoot}/restore-marker.jpg`,
+          md5: "restore-marker",
+          mtime: markerMtime,
+          timestamp: markerMtime,
+          lastAccessMs: markerMtime,
+          state: "processed",
+          originalSize: 123,
+          sourceMtime: markerMtime,
+          sourceSize: 123
+        }
       };
       const vaultTrashCallsBeforeSave = vaultTrashCallCount;
       await p.cache.saveCache({ mergeDiskEntries: false, authoritative: true });
@@ -1241,7 +1312,8 @@
       const targetBackup = backups[0];
       const originalRestore = p.cache.restoreFromBackup.bind(p.cache);
       let restoredValue = null;
-      p.cache.restoreFromBackup = async (value) => {
+      p.cache.restoreFromBackup = async (value, preview) => {
+        assert(preview?.name === targetBackup && preview?.currentRevision && preview?.backupRevision, "Restore lost confirmed revisions");
         restoredValue = value;
         return true;
       };
@@ -1250,14 +1322,53 @@
         const select = root.querySelector("select");
         assert(!!select, "Cache restore dropdown missing");
         assert(Array.from(select.options).some((option) => option.value === targetBackup), "Created backup is missing from dropdown", { targetBackup });
-        select.value = targetBackup;
-        select.dispatchEvent(new Event("change", { bubbles: true }));
-        await sleep(600);
-        assert(restoredValue === targetBackup, "Dropdown did not dispatch restoreFromBackup", { restoredValue, targetBackup });
+        for (const confirm of [false, true]) {
+          select.value = targetBackup;
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+          const review = await waitForReview();
+          assert(!restoredValue && review.textContent.includes(targetBackup), "Backup selection did not show a read-only comparison");
+          clickElement(review.querySelector(confirm ? ".tiny-local-review-confirm" : ".tiny-local-review-close"));
+          await sleep(350);
+          assert(restoredValue === (confirm ? targetBackup : null), "Restore decision was ignored", { confirm, restoredValue });
+        }
       } finally {
         p.cache.restoreFromBackup = originalRestore;
       }
       return { backupCount: backups.length, targetBackup };
+    });
+
+    await check("settings: cache diagnostics are read-only", async () => {
+      const root = await openSettings(".tiny-local-cache-check button");
+      const button = root.querySelector(".tiny-local-cache-check button");
+      assert(button, "Missing cache check button");
+      const before = await adapter.read(p.cache.cacheFile);
+      clickElement(button);
+      const review = await waitForReview(15000);
+      assert(review.querySelectorAll(".tiny-local-review-row").length >= 8, "Missing cache check counters");
+      assert(!review.querySelector(".tiny-local-review-confirm"), "Read-only report offers a write action");
+      clickElement(review.querySelector(".tiny-local-review-close"));
+      const after = await adapter.read(p.cache.cacheFile);
+      assert(after === before, "Cache diagnostics wrote to history");
+      return { readOnly: true };
+    });
+
+    await check("settings: savings by folder and format", async () => {
+      const root = await openSettings(".tiny-local-savings-details button");
+      clickElement(root.querySelector(".tiny-local-savings-details button"));
+      const review = await waitForReview(15000);
+      assert(review.querySelectorAll(".tiny-local-review-row").length >= 2, "Missing grouped savings");
+      assert(!review.querySelector(".tiny-local-review-confirm"), "Savings details offer a write action");
+      clickElement(review.querySelector(".tiny-local-review-close"));
+      return { readOnly: true };
+    });
+
+    await check("settings: last batch report opens without a write action", async () => {
+      const root = await openSettings(".tiny-local-batch-report button");
+      clickElement(root.querySelector(".tiny-local-batch-report button"));
+      const review = await waitForReview();
+      assert(!review.querySelector(".tiny-local-review-confirm"), "Report offers a write operation");
+      clickElement(review.querySelector(".tiny-local-review-close"));
+      return { readOnly: true };
     });
 
     await check("settings: all action buttons dispatch their intended operations", async () => {
@@ -1295,7 +1406,7 @@
       try {
         const root = await openSettings();
         const buttons = Array.from(root.querySelectorAll("button"))
-          .filter((button) => !button.classList.contains("tiny-local-roots-pill"));
+          .filter((button) => !button.classList.contains("tiny-local-roots-pill") && !button.closest(".tiny-local-cache-check, .tiny-local-batch-report, .tiny-local-savings-details"));
         assert(buttons.length >= 8, "Expected at least 8 settings buttons", { count: buttons.length, texts: buttons.map((button) => button.textContent.trim()) });
         const buttonIndexes = {
           refreshUncompressed: 1,
@@ -1349,34 +1460,46 @@
       const missingLegacyKey = `legacy:${qaRoot}/Cache/missing-legacy.jpg`;
       const existingLegacyKey = `legacy:${legacySource.path}`;
       const staleKey = p.cache.buildCacheKey(tiny.path, "stale-modern", Math.max(1, tiny.stat.mtime - 1));
-      p.cache.cacheData.entries[missingModernKey] = {
-        path: `${qaRoot}/Cache/missing.jpg`,
-        md5: "missing-modern",
-        mtime: missingMtime,
-        timestamp: missingMtime,
-        state: "skipped",
-        originalSize: 100,
-        sourceMtime: missingMtime,
-        sourceSize: 100
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [missingModernKey]: {
+          path: `${qaRoot}/Cache/missing.jpg`,
+          md5: "missing-modern",
+          mtime: missingMtime,
+          timestamp: missingMtime,
+          state: "skipped",
+          originalSize: 100,
+          sourceMtime: missingMtime,
+          sourceSize: 100
+        }
       };
-      p.cache.cacheData.entries[missingLegacyKey] = {
-        path: `${qaRoot}/Cache/missing-legacy.jpg`,
-        state: "processed",
-        timestamp: 1
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [missingLegacyKey]: {
+          path: `${qaRoot}/Cache/missing-legacy.jpg`,
+          state: "processed",
+          timestamp: 1
+        }
       };
-      p.cache.cacheData.entries[existingLegacyKey] = {
-        path: legacySource.path,
-        state: "processed",
-        originalSize: legacySource.stat.size,
-        timestamp: 1
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [existingLegacyKey]: {
+          path: legacySource.path,
+          state: "processed",
+          originalSize: legacySource.stat.size,
+          timestamp: 1
+        }
       };
-      p.cache.cacheData.entries[staleKey] = {
-        path: tiny.path,
-        md5: "stale-modern",
-        state: "skipped",
-        sourceMtime: Math.max(1, tiny.stat.mtime - 1),
-        sourceSize: tiny.stat.size + 1,
-        timestamp: 1
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [staleKey]: {
+          path: tiny.path,
+          md5: "stale-modern",
+          state: "skipped",
+          sourceMtime: Math.max(1, tiny.stat.mtime - 1),
+          sourceSize: tiny.stat.size + 1,
+          timestamp: 1
+        }
       };
       await p.cache.saveCache({ mergeDiskEntries: false, authoritative: true });
       const compacted = await p.cache.compactCache();
@@ -1387,16 +1510,19 @@
 
       const markerMtime = Date.now();
       const markerKey = p.cache.buildCacheKey(`${qaRoot}/Cache/backup-marker.jpg`, "backup-marker", markerMtime);
-      p.cache.cacheData.entries[markerKey] = {
-        path: `${qaRoot}/Cache/backup-marker.jpg`,
-        md5: "backup-marker",
-        mtime: markerMtime,
-        timestamp: markerMtime,
-        lastAccessMs: markerMtime,
-        state: "processed",
-        originalSize: 456,
-        sourceMtime: markerMtime,
-        sourceSize: 456
+      p.cache.cacheData.entries = {
+        ...p.cache.cacheData.entries,
+        [markerKey]: {
+          path: `${qaRoot}/Cache/backup-marker.jpg`,
+          md5: "backup-marker",
+          mtime: markerMtime,
+          timestamp: markerMtime,
+          lastAccessMs: markerMtime,
+          state: "processed",
+          originalSize: 456,
+          sourceMtime: markerMtime,
+          sourceSize: 456
+        }
       };
       await p.cache.saveCache({ mergeDiskEntries: false, authoritative: true });
       await p.cache.createBackup();
@@ -1409,7 +1535,9 @@
         ownership.recordFileWithExpectedSha256Sync(backupAbsolutePath, expectedSha256);
       }
       const targetBackup = backups[0];
-      delete p.cache.cacheData.entries[markerKey];
+      const remainingEntries = { ...p.cache.cacheData.entries };
+      delete remainingEntries[markerKey];
+      p.cache.cacheData.entries = remainingEntries;
       await p.cache.saveCache({ mergeDiskEntries: false, authoritative: true });
       const restored = await p.cache.restoreFromBackup(targetBackup);
       assert(restored === true, "restoreFromBackup returned false", { targetBackup });
@@ -1484,22 +1612,32 @@
       };
       p.addFolderContextMenu(menu, folder);
       assert(items.length === 1 && typeof items[0].callback === "function", "Folder context menu item missing", items);
-      await items[0].callback();
+      const processing = items[0].callback();
+      await confirmQaReview("compress");
+      await processing;
       return await assertCompressed(file, "folder context menu");
     });
 
     await check("commands: compress images in active note", async () => {
       const noteImageA = await createImage(`${qaRoot}/Note/note-a.jpg`, "jpg", 6);
       const noteImageB = await createImage(`${qaRoot}/Note/note-b.png`, "png", 7);
-      const note = await createTextFile(`${qaRoot}/Note/note.md`, `# Runtime QA\n\n![[${noteImageA.path}]]\n\n![[${noteImageB.path}]]\n`);
+      const linkOnly = await createSmallJpeg(`${qaRoot}/Note/link-only.jpg`);
+      const note = await createTextFile(`${qaRoot}/Note/note.md`, [
+        "# Runtime QA",
+        `![[${noteImageA.path}]] [plain link](${linkOnly.path})`,
+        `![local](${noteImageB.name})`,
+        `\\![[${linkOnly.path}]]`
+      ].join("\n\n"));
       await app.workspace.getLeaf(false).openFile(note);
       await sleep(1200);
       const discovered = await p.imageScanner.getImagesInNote(note);
       assert(discovered.some((file) => file.path === noteImageA.path), "Image scanner did not find note JPG", discovered.map((file) => file.path));
       assert(discovered.some((file) => file.path === noteImageB.path), "Image scanner did not find note PNG", discovered.map((file) => file.path));
+      assert(discovered.length === 2, "Image scanner included a plain link or escaped embed", discovered.map((file) => file.path));
       await runCommand("compress-images-in-note");
       const a = await assertCompressed(noteImageA, "command note jpg");
       const b = await assertCompressed(noteImageB, "command note png");
+      assert(p.cache.getEntriesForPath(linkOnly.path).length === 0, "Note command processed the non-embedded image");
       return { discovered: discovered.map((file) => file.path), outputs: [a, b] };
     });
 
@@ -1592,6 +1730,56 @@
       return { result, outputVaultFilesSeen: outputFiles.length };
     });
 
+    await check("compression: pause, resume, inspect and cancel a manual queue", async () => {
+      await assertQaRuntimeScope("manual queue controls");
+      const file = app.vault.getFileByPath(`${qaRoot}/All/all-command.jpg`);
+      assert(file && await p.cache.isFileAlreadyProcessed(file), "Manual queue probe needs a cached QA file");
+      // Reuse a known processed fixture to exercise a second page without writing 21 files.
+      const count = Math.max(21, p.compressionLimiter.getLimit() + 1);
+      for (const cancel of [false, true]) {
+        const existing = new Set(p.managedModals);
+        const pending = p.processBatchCompression(Array(count).fill(file), "QA controls");
+        const modal = [...p.managedModals].find(candidate => !existing.has(candidate));
+        try {
+          const pause = modal?.contentEl.querySelector(".tiny-local-progress-pause");
+          const action = modal?.contentEl.querySelector(".tiny-local-progress-cancel");
+          assert(pause && action, "Manual queue controls are missing");
+          clickElement(pause);
+          await sleep(120);
+          assert(modal.isPaused() && p.compressionWorkflowsInFlight > 0, "Manual pause did not hold queued work");
+          clickElement(cancel ? action : pause);
+          await pending;
+          assert(!modal.isPaused() && p.compressionWorkflowsInFlight === 0, "Manual queue did not release its guard");
+          const report = p.batchCompressionService.lastReport;
+          assert(report?.cancelled === cancel && report.compressed === 0, "Unexpected queue report", { cancel });
+          if (!cancel) {
+            assert(report.items.length === count && !action.disabled, "Missing per-file skip reasons");
+            assert(action.ownerDocument.activeElement === action, "Completed queue lost keyboard access to the report");
+            clickElement(action);
+            const review = await waitForReview();
+            const rows = () => review.querySelectorAll(".tiny-local-review-list .tiny-local-review-row").length;
+            const next = review.querySelector(".tiny-local-review-next");
+            const previous = review.querySelector(".tiny-local-review-previous");
+            const close = review.querySelector(".tiny-local-review-close");
+            await sleep(100);
+            assert(review.ownerDocument.activeElement === close, "Report did not focus the safe close button");
+            assert(rows() === 20, "Skip report did not limit the first page");
+            next.focus();
+            clickElement(next);
+            assert(rows() === count - 20, "Skip report lost entries on the next page");
+            assert(next.disabled && review.ownerDocument.activeElement === previous, "Last report page lost keyboard focus");
+            clickElement(previous);
+            assert(previous.disabled && review.ownerDocument.activeElement === next, "First report page lost keyboard focus");
+            clickElement(close);
+          }
+        } finally {
+          if (modal && p.managedModals.has(modal)) modal.close();
+          await pending;
+        }
+      }
+      return { cachedInputs: count, resumed: true, cancelled: true };
+    });
+
     await check("compression: background batch compression works without modal workflow", async () => {
       const file = await createImage(`${qaRoot}/Background/background.jpg`, "jpg", 10);
       await p.processBatchCompressionBackground([file]);
@@ -1628,6 +1816,7 @@
       app.setting?.close?.();
       await sleep(200);
       assert(p.settingsTab?._isVisible === false, "Plugin-owned settings tab remained visible after settings close");
+      assert(p.managedModals.size === 0, "A prior managed modal remained open before status menu QA");
       await p.statusBarController.update();
       const statusText = p.statusBarItem?.getText?.() || p.statusBarItem?.textContent || "";
       const aria = p.statusBarItem?.getAttribute?.("aria-label") || "";
@@ -1705,6 +1894,10 @@
           clickElement(items[index]);
           await sleep(250);
           assert(calls[key] === 1, `Status menu item ${key} did not dispatch`, calls);
+          assert(!items[index].isConnected, "Status menu action remained attached after dispatch");
+          items[index].click();
+          items[index].dispatchEvent(new menuWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+          assert(calls[key] === 1, "A detached status menu item dispatched another command", calls);
         }
 
         p.statusBarController.closeMenu();
@@ -1736,13 +1929,12 @@
         });
         assert(edgeItemStyle.boxShadow === "none", "Status menu item still has theme button shadow", { boxShadow: edgeItemStyle.boxShadow });
         p.statusBarController.closeMenu();
-
-        p.statusBarController.closeMenu();
         const originalStatusBarRect = p.statusBarItem.getBoundingClientRect;
         p.statusBarItem.getBoundingClientRect = () => ({ left: 80, top: 700, bottom: 720, width: 140, height: 22 });
         try {
           const statusBarWindow = p.statusBarItem.ownerDocument?.defaultView || window;
           p.statusBarItem.focus();
+          assert(document.activeElement === p.statusBarItem, "Status bar could not receive focus before keyboard open");
           const noteCallsBeforeKeyboard = calls.note;
           p.statusBarItem.dispatchEvent(new statusBarWindow.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true, view: statusBarWindow }));
           const keyboardMenu = await waitForStatusMenu();
@@ -1772,10 +1964,17 @@
           assert(calls.note === noteCallsBeforeKeyboard + 1, "Focused status menu first item did not dispatch", calls);
           assert(!document.querySelector(".tiny-local-status-menu"), "Status menu did not close after focused item action");
 
-          await p.statusBarController.showMenu({ keyboard: true, returnFocusTo: p.statusBarItem, target: p.statusBarItem });
+          const openKeyboardMenu = () => p.statusBarController.showMenu({ keyboard: true, returnFocusTo: p.statusBarItem, target: p.statusBarItem });
+          const dismissed = openKeyboardMenu();
+          p.statusBarController.closeMenu();
+          await dismissed;
+          assert(!document.querySelector(".tiny-local-status-menu"), "Menu reopened after dismissal during the count lookup");
+          await Promise.all([openKeyboardMenu(), openKeyboardMenu()]);
           const spaceMenu = await waitForStatusMenu();
           assert(!!spaceMenu, "Status menu did not reopen with keyboard context");
+          assert(document.querySelectorAll(".tiny-local-status-menu").length === 1, "Overlapping requests left duplicate status menus");
           const spaceItems = Array.from(spaceMenu.querySelectorAll(".tiny-local-status-menu-item"));
+          assert(document.activeElement === spaceItems[0], "Latest status menu lost keyboard focus");
           spaceItems[0].dispatchEvent(new statusBarWindow.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true, view: statusBarWindow }));
           await sleep(250);
           assert(calls.note === noteCallsBeforeKeyboard + 2, "Space did not activate the focused status menu action", calls);
@@ -1814,7 +2013,14 @@
       assert(counts.totalImages > 0, "Image counts did not see QA images", counts);
       assert(stats.cacheStats.total > 0, "Stats cache total is empty after compression", stats.cacheStats);
       assert(typeof savings.savedPercentage === "number" && savings.savedPercentage >= 0 && savings.savedPercentage <= 100, "Savings result invalid", savings);
-      return { counts, cacheStats: stats.cacheStats, savings };
+      const { folders, formats } = await p.savingsCalculator.getSavingsBreakdown();
+      for (const map of [folders, formats]) {
+        for (const field of ["originalSize", "currentSize", "estimatedFiles", "processedFiles", "totalFiles"]) {
+          const grouped = [...map.values()].reduce((sum, group) => sum + group[field], 0);
+          assert(grouped === savings[field], "Grouped statistics differ from the dashboard", { field, grouped, savings });
+        }
+      }
+      return { counts, cacheStats: stats.cacheStats, savings, folders: folders.size, formats: formats.size };
     });
 
     await check("move: command moves compressed outputs to originals and creates backups", async () => {
@@ -1902,15 +2108,20 @@
       try {
         const backupDir = p.getBackupStoragePaths().originalFilesBackups;
         const backupDirAbsolute = absolute(backupDir);
-        await fs.promises.mkdir(path.join(backupDirAbsolute, "backup-test"), { recursive: true });
-        await fs.promises.writeFile(path.join(backupDirAbsolute, "backup-test", "file.txt"), "backup");
+        const ownedBackup = path.join(backupDirAbsolute, "backup-2025-01-05T00-00-00-000Z", "originals");
+        await fs.promises.mkdir(ownedBackup, { recursive: true });
+        await fs.promises.writeFile(path.join(ownedBackup, "file.jpg"), "backup");
         ownership.recordFileWithExpectedSha256Sync(
-          path.join(backupDirAbsolute, "backup-test", "file.txt"),
+          path.join(ownedBackup, "file.jpg"),
           crypto.createHash("sha256").update("backup").digest("hex")
         );
+        const unrelated = path.join(backupDirAbsolute, "keep.txt");
+        await fs.promises.writeFile(unrelated, "keep", { flag: "wx" });
+        ownership.recordFileWithExpectedSha256Sync(unrelated, crypto.createHash("sha256").update("keep").digest("hex"));
         await p.clearOriginalFilesBackups();
-        const remaining = await fs.promises.readdir(backupDirAbsolute).catch(() => []);
-        assert(remaining.length === 0, "clearOriginalFilesBackups did not empty isolated backup dir", { remaining, backupDir });
+        const remaining = await fs.promises.readdir(backupDirAbsolute);
+        assert(remaining.length === 1 && remaining[0] === "keep.txt" && await fs.promises.readFile(unrelated, "utf8") === "keep",
+          "Image cleanup must remove only the owned backup", { remaining, backupDir });
         return { backupDir };
       } finally {
         p.getBackupStoragePaths = originalGetBackupStoragePaths;
@@ -1956,21 +2167,23 @@
     }
   }
 
+  writeProgress("cleaning", "runtime QA");
+  progressPath = "";
+  await check("cleanup: verified test files are released", async () => {
+    // Let Obsidian process file events after this CLI command returns. The wrapper
+    // removes the verified directories and checks both indexes under the same reservation.
+    assert(ownership.cleanup({ filesOnly: qaOwner.owner === "wrapper" }), "Runtime QA ownership ledger is missing");
+    if (qaOwner.owner !== "wrapper") {
+      await p.rebuildImageIndex("runtime-qa-restore");
+      await p.statusBarController.update();
+    }
+  });
   report.finishedAt = new Date().toISOString();
   report.summary = {
     passed: report.checks.filter((item) => item.status === "pass").length,
     failed: report.failures.length,
     warnings: report.warnings.length
   };
-  writeProgress(report.failures.length > 0 ? "completed-with-failures" : "completed", "runtime QA", {
-    summary: report.summary
-  });
-  try {
-    ownership.cleanup();
-  } catch (error) {
-    recordWarning("cleanup.ownership", serializeError(error));
-    report.summary.warnings = report.warnings.length;
-  }
   globalThis.__tinyLocalFullQaLastReport = report;
   return JSON.stringify(report, null, 2);
   } finally {

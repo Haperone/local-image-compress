@@ -14,6 +14,12 @@ type AppWithActiveWorkspaceDom = {
   };
 };
 
+export function isExternalFile(file: unknown): boolean {
+  // Since 1.14, a TFile returned by the workspace can live outside the Vault.
+  const externalFile: unknown = Reflect.get(obsidian, "TExternalFile");
+  return typeof externalFile === "function" && file instanceof externalFile;
+}
+
 export function getVaultFileByPath(vault: obsidian.Vault, filePath: string): obsidian.TFile | null {
   const normalizedPath = normalizeVaultPath(filePath);
   // Obsidian 1.4 fallback is retained below; feature-detect the 1.5.7+ direct API.
@@ -233,16 +239,6 @@ export function getPluginName(self: unknown): string {
   } catch (error) {
     void error;
     return "Local Image Compress";
-  }
-}
-
-export function getPluginId(self: unknown): string {
-  try {
-    const source = self as ManifestLike | null | undefined;
-    return source?.manifest?.id || 'local-image-compress';
-  } catch (error) {
-    void error;
-    return 'local-image-compress';
   }
 }
 

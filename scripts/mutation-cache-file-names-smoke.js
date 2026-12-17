@@ -35,8 +35,8 @@ const cache = loadCacheFileNames();
 
 assert.equal(cache.getCacheBackupTimestamp(new Date("2026-08-24T01:02:03.456Z")), "2026-08-24T01-02-03-456");
 assert.equal(
-  cache.getBrokenCacheFilePath(pathOps, "cache-backups", "2026-08-24T01-02-03-456", "deadbeef"),
-  "cache-backups/broken/tinyLocal-cache.broken-2026-08-24T01-02-03-456-deadbeef.json"
+  cache.getBrokenCacheFilePath(pathOps, "cache-backups", "2026-08-24T01-02-03-456Z", "deadbeef"),
+  "cache-backups/broken/tinyLocal-cache.broken-2026-08-24T01-02-03-456Z-deadbeef.json"
 );
 assert.equal(
   cache.getCacheTempFilePath(pathOps, "vault\\tinyLocal-cache.json", 12, 345, "deadbeef"),
@@ -60,6 +60,37 @@ for (const [predicate, validName, invalidName] of [
   assert.equal(predicate(invalidName), false);
 }
 assert.equal(cache.isCacheTempFileName(".tinyLocal-cache-abc.json"), false);
+
+const recovery = "tinyLocal-cache.broken-2026-08-24T01-02-03-456Z";
+for (const suffix of ["", "-123", "-deadbeef", "-" + "a".repeat(32)]) {
+  const fileName = recovery + suffix + ".json";
+  assert.equal(cache.isValidBrokenCacheFileName(fileName), true, fileName);
+}
+for (const fileName of [
+  recovery.replace("broken-", "broken-copy-") + ".json",
+  recovery + ".json.json",
+  recovery + "-abc.json",
+  recovery + "-deadbee.json",
+  recovery + "-" + "a".repeat(33) + ".json",
+  recovery.slice(0, -1) + ".json"
+]) {
+  assert.equal(cache.isValidBrokenCacheFileName(fileName), false, fileName);
+}
+
+// Run this standalone test outside UTC so local-time parsing fails even on CI.
+process.env.TZ = "America/New_York";
+const created = Date.parse("2026-08-24T01:02:03.456Z");
+const backup = "tinyLocal-cache-backup-2026-08-24T01-02-03-456-deadbeef.json";
+// The three trailing digits in the oldest regular names identify a copy.
+assert.equal(cache.getCacheBackupCreatedAt("tinyLocal-cache-backup-2026-08-24T01-02-03-456.json"), created - 456);
+assert.equal(cache.getCacheBackupCreatedAt(recovery + ".json"), created);
+assert.equal(cache.getCacheBackupCreatedAt(backup), created);
+assert.equal(cache.getCacheBackupCreatedAt(backup.replace("-08-", "-13-")), null);
+assert.equal(cache.getCacheBackupCreatedAt("unknown.json"), null);
+// A copy can inherit the old file's modification time or arrive later via sync.
+assert.equal(cache.getCacheBackupTime(backup, created - 1000), created);
+assert.equal(cache.getCacheBackupTime(backup, created + 1000), created + 1000);
+assert.equal(cache.getCacheBackupTime("unknown.json", created), created);
 
 for (const fileName of [
   "tinyLocal-cache-backup-2026-08-24T01-02-03-456.json",

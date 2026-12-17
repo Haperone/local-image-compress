@@ -5,7 +5,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { spawnSync } = require("child_process");
 const { resolveRepositoryLayout } = require("./repository-layout");
-const { cleanupRuntimeQaOwnershipLedgers } = require("./runtime-qa-ownership");
+const { cleanupRuntimeQaOwnershipLedger, cleanupRuntimeQaOwnershipLedgers } = require("./runtime-qa-ownership");
 
 const pluginId = "local-image-compress";
 const { repositoryRoot: repoRoot, sourceRoot } = resolveRepositoryLayout();
@@ -17,6 +17,7 @@ const vaultRoot = path.resolve(pluginInstallDir, "..", "..", "..");
 const dataJsonPath = path.join(pluginInstallDir, "data.json");
 const preQaSettingsBackupPath = path.join(reportDir, "pre-qa-data-backup.json");
 const QA_STATE_MARKER = "QA-LIC-Runtime-";
+const CLEANUP_INDEX_CHECK = "cleanup: the Vault and image index release this session";
 const cliPath = process.env.OBSIDIAN_CLI || (
   process.platform === "win32" ? "C:\\Program Files\\Obsidian\\Obsidian.com" : "obsidian"
 );
@@ -25,6 +26,7 @@ const ACTIVE_RUNTIME_QA_SYMBOL_KEY = "local-image-compress.runtime-qa-active-v1"
 let runtimeQaMayStillBeActive = false;
 let runtimeQaReservationConfirmed = false;
 let runtimeQaReservationToken = "";
+let runtimeQaCleanupFailed = false;
 
 const args = new Set(process.argv.slice(2));
 const skipReload = args.has("--skip-reload");
@@ -56,7 +58,8 @@ function timestampForFile() {
   return new Date().toISOString().replace(/[:.]/g, "-").replace(/Z$/, "");
 }
 
-function runObsidianCli(cliArgs, description, options = {}) {
+function runObsidianCli(args, description, options = {}) {
+  const cliArgs = [`vault=${path.basename(vaultRoot)}`, ...args];
   const timeoutMs = getObsidianCliTimeoutMs();
   const result = spawnSync(cliPath, cliArgs, {
     cwd: pluginInstallDir,
@@ -271,6 +274,58 @@ function cleanupRuntimeQaVaultArtifacts() {
   });
 }
 
+function buildCleanupCheckExpression(token) {
+  return `(async () => {
+    const current = globalThis[Symbol.for(${JSON.stringify(ACTIVE_RUNTIME_QA_SYMBOL_KEY)})];
+    if (current?.owner !== "wrapper" || current.phase !== "settled" || current.token !== ${JSON.stringify(token)}) {
+      throw new Error("Runtime QA cleanup lost its reservation");
+    }
+    const root = ${JSON.stringify(QA_STATE_MARKER + token)};
+    if (app.vault.getAbstractFileByPath(root)) return { ready: false };
+    const plugin = app.plugins.getPlugin(${JSON.stringify(pluginId)});
+    await plugin.rebuildImageIndex("runtime-qa-restore");
+    await plugin.statusBarController.update();
+    return { ready: plugin.imageIndex.isReady() && !plugin.getAllImageFiles().some(file => file.path.startsWith(root + "/")) };
+  })()`;
+}
+
+async function finishRuntimeQaCleanup(report, token) {
+  const start = Date.now();
+  const check = { name: CLEANUP_INDEX_CHECK, status: "pass" };
+  try {
+    if (report.qaRoot !== QA_STATE_MARKER + token) throw new Error("Runtime QA reported a different session");
+    assertActiveVaultMatchesConfiguredVault();
+    let stateError;
+    try {
+      if (!cleanupRuntimeQaOwnershipLedger({ vaultRoot, pluginInstallDir, sessionId: token })) {
+        throw new Error("Runtime QA directory ownership ledger is missing");
+      }
+    } catch (error) {
+      // Reconcile visible file removals even if cleanup of hidden QA state failed.
+      if (fs.existsSync(path.join(vaultRoot, report.qaRoot))) throw error;
+      stateError = error;
+    }
+    const code = buildCleanupCheckExpression(token);
+    for (;;) {
+      const result = runObsidianCli(["eval", `code=${code}`], "runtime QA index verification");
+      if (JSON.parse(extractEvalPayload(result.stdout)).ready === true) break;
+      if (Date.now() - start > 10000) throw new Error("Obsidian retained deleted QA paths");
+      await new Promise((resolve) => setTimeout(resolve, 150));
+    }
+    if (stateError) throw stateError;
+    report.summary.passed++;
+  } catch (error) {
+    runtimeQaCleanupFailed = true;
+    check.status = "fail";
+    check.error = { message: error.message };
+    report.failures.push(check);
+    report.summary.failed++;
+  }
+  check.durationMs = Date.now() - start;
+  report.checks.push(check);
+  report.finishedAt = new Date().toISOString();
+}
+
 async function main() {
   if (args.has("--help") || args.has("-h")) {
     printHelp();
@@ -316,6 +371,7 @@ async function main() {
   }
 
   const report = parseRuntimeReport(qaResult.stdout);
+  await finishRuntimeQaCleanup(report, reservationToken);
   const reportPath = path.join(reportDir, `runtime-qa-report-${timestampForFile()}.json`);
   fs.writeFileSync(reportPath, JSON.stringify(report, null, 2));
 
@@ -366,7 +422,8 @@ if (require.main === module) {
     }
     try {
       restoreSettingsIfPolluted();
-      cleanupRuntimeQaVaultArtifacts();
+      // A refused cleanup must not start a second traversal of changed directories.
+      if (!runtimeQaCleanupFailed) cleanupRuntimeQaVaultArtifacts();
     } finally {
       try {
         releaseUnusedRuntimeQaReservation(runtimeQaReservationToken);
@@ -378,7 +435,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  CLEANUP_INDEX_CHECK,
   ACTIVE_RUNTIME_QA_SYMBOL_KEY,
+  buildCleanupCheckExpression,
   buildReleaseRuntimeQaExpression,
   buildReserveRuntimeQaExpression
 };

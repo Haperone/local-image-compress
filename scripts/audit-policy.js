@@ -165,25 +165,29 @@ const onloadSource = pluginSource.match(/override onload\(\): void \{[\s\S]*?\n 
 assert(onloadSource.includes("onLayoutReady") && !/\bawait\b|getFiles\(|loadData\(|readFile/.test(onloadSource), "onload must remain registration-only");
 
 const expectedFullVaultScans = [
-  "src-ts/image-index.ts",
-  "src-ts/image-scanner.ts",
-  "src-ts/move-service.ts",
-  "src-ts/move-service.ts",
-  "src-ts/plugin.ts",
-  "src-ts/services/batch-compression-service.ts"
+  ["src-ts/image-index.ts", "getFiles"],
+  ["src-ts/image-scanner.ts", "getFiles"],
+  ["src-ts/move-service.ts", "getFiles"],
+  ["src-ts/move-service.ts", "getFiles"],
+  ["src-ts/plugin.ts", "getFiles"],
+  ["src-ts/services/vault-folders.ts", "getAllFolders"], // folder picker
+  ["src-ts/services/vault-folders.ts", "getAllLoadedFiles"], // same picker before 1.6.6
+  ["src-ts/services/vault-folders.ts", "getFiles"] // explicit whole-vault action
 ];
+// Include calls through local bindings as well as app.vault.
+const enumerationCall = /(?:\.|\[\s*["'])\s*(getFiles|getAllLoadedFiles|getAllFolders)(?:["']\s*\])?\s*(?:\?\.\s*)?\(/g;
 const fullVaultScans = [];
 for (const file of files) {
-  for (const match of file.source.matchAll(/\.vault\.getFiles\(\)/g)) {
-    void match;
-    fullVaultScans.push(file.relativePath);
+  for (const [, method] of file.source.matchAll(enumerationCall)) {
+    fullVaultScans.push([file.relativePath, method]);
   }
 }
 fullVaultScans.sort();
-assert(JSON.stringify(fullVaultScans) === JSON.stringify(expectedFullVaultScans), `Full-vault scan inventory changed: ${fullVaultScans.join(", ")}`);
+assert(JSON.stringify(fullVaultScans) === JSON.stringify(expectedFullVaultScans), `Full-vault scan inventory changed: ${JSON.stringify(fullVaultScans)}`);
 
 if (releaseAudit) {
-  for (const boundaryPath of [...new Set([...expectedFsBoundaryFiles, ...expectedFullVaultScans])]) {
+  const scanFiles = expectedFullVaultScans.map(([source]) => source);
+  for (const boundaryPath of new Set([...expectedFsBoundaryFiles, ...scanFiles])) {
     assert(releaseAudit.includes(`\`${boundaryPath}\``), `Release audit is missing boundary disposition for ${boundaryPath}`);
   }
 }

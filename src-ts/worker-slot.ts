@@ -26,8 +26,6 @@ type WorkerErrorPayload = {
   skipReason?: string;
 };
 
-export type WorkerHostApp = unknown;
-
 type WorkerMessageEnvelope = {
   type?: unknown;
   id?: unknown;
@@ -86,7 +84,6 @@ export class WorkerSlot {
 
   constructor(
     private readonly workerFactory: WorkerFactory | null,
-    private readonly getApp: () => WorkerHostApp,
     private readonly getTimeoutMs: () => number,
     private readonly getInitTimeoutMs: () => number,
     private readonly workerSource: string,
@@ -161,7 +158,7 @@ export class WorkerSlot {
         this.clearWorkerTimeout(timeoutHandle);
         this.workerInit = null;
         this.wasmReady = false;
-        this.wasmInitError = error instanceof Error ? error : new Error(String(error));
+        this.wasmInitError = error instanceof Error ? error : new Error(String(error), { cause: error });
         this.terminateWorker();
         reject(this.wasmInitError);
       }
@@ -260,7 +257,7 @@ export class WorkerSlot {
             this.clearWorkerTimeout(timeoutHandle);
             this.activeJob = null;
           }
-          reject(error instanceof Error ? error : new Error(String(error)));
+          reject(error instanceof Error ? error : new Error(String(error), { cause: error }));
         }
       });
     } finally {

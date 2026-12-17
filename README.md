@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF, and AVIF are intentionally skipped in this release be
 | JPEG quality | JPEG compression quality | 1-95 | `85` |
 | Allowed roots | Relative paths where compression is allowed. Empty = entire vault | list of strings | empty |
 | Output folder | Folder where compressed files are saved | string | `Compressed` |
+| Save resources | Compress one image at a time and limit parallel file checks. Image quality stays the same. | boolean | `false` |
 | Auto-compress new files | Compress new images when they are added | boolean | `false` |
 | Background compression | Compress in the background when inactive | boolean | `true` |
 | Background threshold | Number of uncompressed images required to start background compression automatically | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF, and AVIF are intentionally skipped in this release be
 1. Compressed files are saved in the `Compressed` folder while preserving the original path structure.
 2. The cache records processed files and their original sizes to prevent repeated compression and calculate savings correctly.
 3. “Move compressed files” moves files from `Compressed` back to their original locations when the original is inside an allowed root. A backup is created before moving.
+
+Before a manual batch starts, review the estimated savings. You can pause, resume or cancel the queue. In settings, see why files were skipped in the last batch of this session and compare savings by folder and format.
+
+Before a manual move, check which files will be replaced and how much space the backup needs. You can check history without modifying it and compare a backup with the current history before confirming a restore.
 
 Minimum sizes for compression: very small files are usually skipped (`<5KB` for PNG and `<10KB` for JPEG).
 
@@ -111,7 +116,7 @@ How this is handled safely:
 
 - **Network**: the plugin makes no runtime network requests. PNG/JPEG codecs are bundled in `main.js`; images are not uploaded.
 - **Telemetry and ads**: no analytics, telemetry, crash reporting, tracking, dynamic ads, or self-update mechanism is included.
-- **Accounts and payments**: no account, subscription, license key, or payment is required. The optional Buy Me a Coffee and Telegram support links in settings open external pages only when clicked.
+- **Accounts and payments**: no account, subscription, license key, or payment is required. The optional Buy Me a Coffee, Ko-fi, and Telegram support links in settings open external pages only when clicked.
 - **Vault files**: the plugin reads supported images selected by commands, automation, or allowed roots. It writes compressed output to the configured vault-relative folder and replaces originals only through the documented move or auto-move workflow after creating backups.
 - **Local state**: cache data is stored in the plugin folder. Cache and move backups are stored under `Vault/.local-image-compress/backups/`.
 - **External files**: plugin-managed data stays inside the current vault. The “Open folder” actions only ask the operating system to reveal documented backup folders; they do not transmit data.
@@ -130,7 +135,10 @@ Reload the plugin. If the error occurs again, include your Obsidian version, pla
 They are stored in `Compressed` by default. To replace the originals, use “Move compressed files”.
 
 **How are savings calculated?**
-Savings are exact when the cache contains the original and output sizes. For uncompressed PNG/JPEG files, the plugin uses conservative estimates with capped ratios; the current sizes of compressed files are read from disk when needed.
+The plugin compares the original size with the size of the compressed result. For older records missing the original size, it uses conservative estimates with capped ratios and marks the result with `~`. Skipped and unprocessed images contribute no savings.
+
+**How do I keep my settings and history when updating?**
+Keep `data.json` and `tinyLocal-cache.json` in the plugin folder. A manual update only needs `main.js`, `manifest.json` and `styles.css`. The plugin verifies a backup before migrating an older cache. If settings cannot be read, startup stops to protect your folder restrictions. Check `data.json` and reload the plugin.
 
 ### License
 GPL-3.0-or-later. Third-party licenses and notices: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

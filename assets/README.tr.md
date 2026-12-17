@@ -53,6 +53,7 @@ WebP, GIF, BMP, HEIC/HEIF ve AVIF, eklenti bu biçimlerin kodlayıcılarını i�
 | JPEG kalitesi | JPEG sıkıştırma kalitesi | 1-95 | `85` |
 | İzin verilen kökler | Sıkıştırmaya izin verilen göreli yollar. Boş = tüm kasa | dize listesi | boş |
 | Çıktı klasörü | Sıkıştırılmış dosyaların kaydedildiği klasör | dize | `Compressed` |
+| Kaynak tasarrufu | Görselleri tek tek sıkıştırır ve eş zamanlı dosya denetimlerini sınırlar. Kalite değişmez. | mantıksal | `false` |
 | Yeni dosyaları otomatik sıkıştır | Yeni görselleri eklendiklerinde sıkıştır | mantıksal | `false` |
 | Arka plan sıkıştırması | Hareketsizlikte arka planda sıkıştır | mantıksal | `true` |
 | Arka plan eşiği | Otomatik başlatma için gereken sıkıştırılmamış görsel sayısı | 10-1000 | `50` |
@@ -67,6 +68,10 @@ WebP, GIF, BMP, HEIC/HEIF ve AVIF, eklenti bu biçimlerin kodlayıcılarını i�
 1. Sıkıştırılmış dosyalar özgün yol yapısı korunarak `Compressed` klasörüne kaydedilir.
 2. Önbellek, yinelenen sıkıştırmayı önlemek ve tasarrufu doğru hesaplamak için işlenen dosyaları ve özgün boyutları kaydeder.
 3. “Sıkıştırılmış dosyaları taşı”, özgün dosya izin verilen bir kökteyse dosyaları `Compressed` konumundan geri taşır. Önce yedek oluşturulur.
+
+Toplu sıkıştırmayı elle başlatmadan önce tahmini tasarrufu görebilirsiniz. Kuyruğu duraklatabilir, sürdürebilir veya iptal edebilirsiniz. Ayarlarda bu oturumun son toplu işleminde dosyaların neden atlandığını ve klasöre ve biçime göre tasarrufu görebilirsiniz.
+
+Dosyaları elle taşımadan önce hangi dosyaların değiştirileceğini ve yedek için gereken alanı kontrol edin. Geçmişi değiştirmeden inceleyebilir ve geri yüklemeyi onaylamadan önce yedeği mevcut geçmişle karşılaştırabilirsiniz.
 
 Çok küçük dosyalar genellikle atlanır (PNG için `<5KB`, JPEG için `<10KB`).
 
@@ -130,7 +135,10 @@ Eklentiyi yeniden yükleyin. Hata tekrarlanırsa rapora Obsidian sürümünü, p
 Varsayılan olarak `Compressed` içinde. Orijinalleri değiştirmek için “Sıkıştırılmış dosyaları taşı”yı kullanın.
 
 **Tasarruf nasıl hesaplanır?**
-Önbellek özgün ve çıktı boyutlarını içeriyorsa hesap kesindir. Sıkıştırılmamış PNG/JPEG için sınırlı oranlı ihtiyatlı tahminler kullanılır; güncel boyutlar gerektiğinde diskten okunur.
+Eklenti özgün dosya boyutuyla sıkıştırma sonrasındaki boyutu karşılaştırır. Eski bir kayıtta özgün boyut eksikse `~` işareti değerin tahmini olduğunu gösterir. Atlanan veya henüz işlenmeyen görseller tasarruf sağlamaz.
+
+**Güncellerken ayarlarımı ve geçmişimi nasıl korurum?**
+`data.json` ve `tinyLocal-cache.json` dosyalarını eklenti klasöründe bırakın. Elle güncellerken yalnızca `main.js`, `manifest.json` ve `styles.css` dosyalarını değiştirin.
 
 ### Lisans
 GPL-3.0-or-later. Üçüncü taraf lisansları ve bildirimleri: [THIRD_PARTY_NOTICES.md](https://github.com/Haperone/local-image-compress/blob/main/THIRD_PARTY_NOTICES.md).

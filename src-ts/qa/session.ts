@@ -3,7 +3,7 @@ import type LocalImageCompressPlugin from "../plugin";
 import type { BackupStoragePaths } from "../backup-storage";
 import type { CacheData } from "../types";
 import type { PlatformPorts } from "../platform";
-import { normalizeSettings } from "../settings";
+import { cloneSettings, normalizeSettings } from "../settings";
 import { randomHexSuffix } from "../utils";
 import {
   MOBILE_QA_JOURNAL_SCHEMA,
@@ -11,7 +11,7 @@ import {
   MOBILE_QA_REPORT_ROOT,
   MOBILE_QA_REPORT_SCHEMA,
   MOBILE_QA_SESSION_PREFIX,
-  cloneSettings,
+  capturePropertyRestorer,
   formatMobileQaTextReport,
   getMobileQaJournalPath,
   getMobileQaProgressPath,
@@ -47,12 +47,10 @@ export type SessionRuntimeState = {
   originalCacheFile: string;
   originalCacheBackupsDir: string;
   originalCacheData: CacheData;
-  originalGetBackupStoragePaths: () => BackupStoragePaths;
-  hadOwnBackupStorageMethod: boolean;
-  originalSaveSettings: LocalImageCompressPlugin["saveSettings"];
-  hadOwnSaveSettingsMethod: boolean;
-  originalCompressorCompress: LocalImageCompressPlugin["compressor"]["compress"];
-  hadOwnCompressorCompressMethod: boolean;
+  restoreBackupStoragePaths: () => void;
+  restoreSaveSettings: () => void;
+  restoreCompress: () => void;
+  restoreBatchReport: () => void;
   blockedSettingsSaveAttempts: number;
   observedCompressionInputs: string[];
   blockedCompressionInputs: string[];
@@ -193,14 +191,10 @@ export class MobileQaSessionStore {
       originalCacheFile,
       originalCacheBackupsDir: this.plugin.cache.cacheBackupsDir,
       originalCacheData: this.plugin.cache.cacheData,
-      originalGetBackupStoragePaths: this.plugin.getBackupStoragePaths.bind(this.plugin),
-      hadOwnBackupStorageMethod: Object.prototype.hasOwnProperty.call(this.plugin, "getBackupStoragePaths"),
-      // Keep the exact instance property so a test/mock override can be restored byte-for-byte.
-      originalSaveSettings: this.plugin["saveSettings"],
-      hadOwnSaveSettingsMethod: Object.prototype.hasOwnProperty.call(this.plugin, "saveSettings"),
-      // Keep the exact compressor override; the normal prototype method is restored by deletion.
-      originalCompressorCompress: this.plugin.compressor["compress"],
-      hadOwnCompressorCompressMethod: Object.prototype.hasOwnProperty.call(this.plugin.compressor, "compress"),
+      restoreBackupStoragePaths: capturePropertyRestorer(this.plugin, "getBackupStoragePaths"),
+      restoreSaveSettings: capturePropertyRestorer(this.plugin, "saveSettings"),
+      restoreCompress: capturePropertyRestorer(this.plugin.compressor, "compress"),
+      restoreBatchReport: capturePropertyRestorer(this.plugin.batchCompressionService, "lastReport"),
       blockedSettingsSaveAttempts: 0,
       observedCompressionInputs: [],
       blockedCompressionInputs: [],
@@ -216,6 +210,7 @@ export class MobileQaSessionStore {
       await this.createSessionRoot(journal);
       sessionRootCreated = true;
       this.applyIsolation(journal, runtime);
+      this.plugin.batchCompressionService.lastReport = null;
       await this.updatePhase(journal, "running");
       return prepared;
     } catch (error) {
@@ -241,7 +236,7 @@ export class MobileQaSessionStore {
         cleanupFailure = sanitizeMobileQaMessage(cleanupError, journal.sessionRoot);
       }
       if (cleanupFailure) {
-        throw new Error(`${sanitizeMobileQaMessage(error, journal.sessionRoot)} Cleanup requires reload: ${cleanupFailure}`);
+        throw new Error(`${sanitizeMobileQaMessage(error, journal.sessionRoot)} Cleanup requires reload: ${cleanupFailure}`, { cause: error });
       }
       throw error;
     }
@@ -629,7 +624,8 @@ export class MobileQaSessionStore {
     this.plugin.saveSettings = async () => {
       runtime.blockedSettingsSaveAttempts++;
     };
-    this.plugin.compressor.compress = async (...args: Parameters<SessionRuntimeState["originalCompressorCompress"]>) => {
+    const compress = this.plugin.compressor.compress.bind(this.plugin.compressor);
+    this.plugin.compressor.compress = async (...args) => {
       const [file, settings, operation] = args;
       const sourcePath = normalizePath(file?.path || "");
       const operationSourcePath = normalizePath(operation?.sourcePath || "");
@@ -645,7 +641,7 @@ export class MobileQaSessionStore {
       }
       runtime.observedCompressionInputs.push(sourcePath);
       runtime.observedCompressionOutputs.push(outputPath);
-      return await runtime.originalCompressorCompress.apply(this.plugin.compressor, args);
+      return await compress(...args);
     };
     this.plugin.cache.cancelPendingSave();
     this.plugin.cache.cacheFile = fsPort.joinPath(cacheRoot, "tinyLocal-cache.json");
@@ -664,21 +660,10 @@ export class MobileQaSessionStore {
   }
 
   private restoreRuntimeMethods(runtime: SessionRuntimeState): void {
-    if (runtime.hadOwnBackupStorageMethod) {
-      this.plugin.getBackupStoragePaths = runtime.originalGetBackupStoragePaths;
-    } else {
-      Reflect.deleteProperty(this.plugin, "getBackupStoragePaths");
-    }
-    if (runtime.hadOwnSaveSettingsMethod) {
-      this.plugin.saveSettings = runtime.originalSaveSettings;
-    } else {
-      Reflect.deleteProperty(this.plugin, "saveSettings");
-    }
-    if (runtime.hadOwnCompressorCompressMethod) {
-      this.plugin.compressor.compress = runtime.originalCompressorCompress;
-    } else {
-      Reflect.deleteProperty(this.plugin.compressor, "compress");
-    }
+    runtime.restoreBackupStoragePaths();
+    runtime.restoreSaveSettings();
+    runtime.restoreCompress();
+    if (!this.plugin.isUnloading) runtime.restoreBatchReport();
   }
 
   private envelopeFor(journal: MobileQaSessionJournal): MobileQaJournalEnvelope {
@@ -946,7 +931,7 @@ export class MobileQaSessionStore {
       }
       await this.plugin.app.vault.create(normalizedPath, text);
     }
-    let committedText: string | null = null;
+    let committedText: string | null;
     try {
       committedText = await this.ports.fs.readText(normalizedPath);
     } catch {
@@ -983,7 +968,7 @@ export async function getMobileQaDeviceOwnerId(ownerWindow: Window): Promise<str
       throw new Error("Mobile QA device owner id failed persistent readback");
     }
   } catch (error) {
-    throw new Error(`Mobile QA requires persistent local storage for crash recovery: ${sanitizeMobileQaMessage(error, "")}`);
+    throw new Error(`Mobile QA requires persistent local storage for crash recovery: ${sanitizeMobileQaMessage(error, "")}`, { cause: error });
   }
   return ownerId;
 }

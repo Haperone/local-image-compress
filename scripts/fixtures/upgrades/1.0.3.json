@@ -1,0 +1,73 @@
+{
+  "version": "1.0.3",
+  "rev": "15167f1",
+  "files": [
+    {
+      "path": "Фото/окно.jpg",
+      "size": 40000,
+      "mtime": 1797477596656.0308,
+      "byte": 66
+    },
+    {
+      "path": "Фото/ночь.png",
+      "size": 1200,
+      "mtime": 1797477596621.7378,
+      "byte": 65
+    }
+  ],
+  "settings": {
+    "pngQuality": {
+      "min": 65,
+      "max": 80
+    },
+    "jpegQuality": 77,
+    "allowedRoots": [
+      "Фото"
+    ],
+    "outputFolder": "Compressed",
+    "autoCompressNewFiles": false,
+    "autoBackgroundCompression": false,
+    "autoBackgroundThreshold": 50,
+    "inactivityThresholdMinutes": 2,
+    "autoBackupsRetentionEnabled": false,
+    "autoBackupsRetentionDays": 30,
+    "autoMoveCompressedEnabled": false,
+    "autoMoveCompressedThreshold": 50
+  },
+  "cache": {
+    "entries": {
+      "v2:b68a004e11e44cb502c1e6c2704c0149b24dfafb73bca22f2ce82ff9a0cc381d": {
+        "path": "Фото/окно.jpg",
+        "md5": "87c841b873fc8af2a3fc677f014a1be5",
+        "mtime": 1797477596622,
+        "timestamp": 1797477596656,
+        "lastAccessMs": 1797477596686,
+        "originalSize": 80000,
+        "sourceMtime": 1797477596622,
+        "sourceSize": 80000,
+        "state": "moved",
+        "stateUpdatedAt": 1797477596656,
+        "pendingSince": 1797477596638,
+        "outputPath": "Compressed/Фото/окно.jpg",
+        "outputMtime": 1797477596637,
+        "outputSize": 40000,
+        "processedMtime": 1797477596656,
+        "processedSize": 40000
+      },
+      "v2:cc0ba2a4aa5bd84be2ff5752858d756327d9ba4df08ebad6091131395c8e4114": {
+        "path": "Фото/ночь.png",
+        "md5": "60f1a26612dc049ce3e00fe917b6475d",
+        "mtime": 1797477596621.7378,
+        "timestamp": 1797477596670,
+        "lastAccessMs": 1797477596686,
+        "state": "skipped",
+        "stateUpdatedAt": 1797477596670,
+        "skipReason": "too_small",
+        "originalSize": 1200,
+        "sourceMtime": 1797477596622,
+        "sourceSize": 1200
+      }
+    },
+    "version": "2.0.0"
+  }
+}

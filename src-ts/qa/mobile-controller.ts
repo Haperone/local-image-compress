@@ -55,7 +55,7 @@ class MobileQaConfirmationModal extends Modal {
   }
 
   override onOpen(): void {
-    this.setTitle("Run mobile runtime qa?");
+    this.titleEl.setText("Run mobile runtime qa?");
     this.contentEl.createEl("p", {
       text: "This creates synthetic images, isolated cache data, compressed outputs, move backups, and reports in the marked qa vault. Do not run it in a personal vault."
     });

@@ -91,27 +91,9 @@ const syncFsExceptionScopes = [
   },
   {
     file: "src-ts/cache.ts",
-    startPattern: /^\s*removeStaleCacheLockSync\(/,
-    endPattern: /^\s*async acquireCacheWriteLock\(/,
-    reason: "Synchronous cache lock cleanup is isolated to the unload durability path and explicit recovery tests."
-  },
-  {
-    file: "src-ts/cache.ts",
-    startPattern: /^\s*acquireCacheWriteLockSync\(/,
-    endPattern: /^\s*async releaseCacheWriteLock\(/,
-    reason: "Synchronous cache lock acquisition is isolated to the unload durability path and explicit recovery tests."
-  },
-  {
-    file: "src-ts/cache.ts",
-    startPattern: /^\s*releaseCacheWriteLockSync\(/,
-    endPattern: /^\s*mergeCacheEntries\(/,
-    reason: "Synchronous cache lock release is isolated to the unload durability path and explicit recovery tests."
-  },
-  {
-    file: "src-ts/cache.ts",
-    startPattern: /^\s*mergeDiskCacheEntriesSync\(/,
-    endPattern: /^\s*createBrokenCacheCopySync\(/,
-    reason: "Synchronous disk merge is isolated to the unload durability path and explicit recovery tests."
+    startPattern: /^\s*readCacheRawIfPresentSync\(/,
+    endPattern: /^\s*isPlainRecord\(/,
+    reason: "Synchronous cache revision reads support unload durability and pending-write recovery."
   },
   {
     file: "src-ts/cache.ts",
@@ -120,10 +102,16 @@ const syncFsExceptionScopes = [
     reason: "Synchronous corrupt-cache recovery is retained only for explicit recovery tests."
   },
   {
-    file: "src-ts/cache.ts",
-    startPattern: /^\s*writeCacheFileSyncAtomic\(/,
-    endPattern: /^\s*async writeCacheFileAtomic\(/,
-    reason: "Synchronous atomic write is required only to flush pending cache state during unload and by recovery tests."
+    file: "src-ts/services/cache-storage.ts",
+    startPattern: /^  persistPendingCacheWriteSync\(/,
+    endPattern: /^  \}$/,
+    reason: "Only unload may need to stage a complete pending cache snapshot synchronously."
+  },
+  {
+    file: "src-ts/services/cache-storage.ts",
+    startPattern: /^  recoverPendingCacheWritesSync\(/,
+    endPattern: /^  \}$/,
+    reason: "Synchronous pending cache recovery supports only explicit recovery tests."
   },
   {
     file: "src-ts/cache.ts",

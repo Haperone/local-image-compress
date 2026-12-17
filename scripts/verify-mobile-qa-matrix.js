@@ -2,6 +2,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { CLEANUP_INDEX_CHECK } = require("./run-runtime-qa");
 
 const scriptsDir = __dirname;
 const runtimeQaPath = path.join(scriptsDir, "runtime-qa.js");
@@ -30,6 +31,8 @@ const runtimeChecks = Array.from(runtimeSource.matchAll(/\bawait\s+check\(\s*(["
 if (runtimeChecks.length === 0) {
   fail("runtime-qa.js contains no await check(...) calls");
 }
+// The CLI can check index convergence only after its renderer command has returned.
+runtimeChecks.push(CLEANUP_INDEX_CHECK);
 if (new Set(runtimeChecks).size !== runtimeChecks.length) {
   fail("runtime-qa.js contains duplicate check names");
 }
